@@ -8,6 +8,7 @@ import {
   feedAmountIsVolume,
   intakeLevelLabel,
   sanitizeHiddenActivities,
+  timerLabel,
   visibleActivities,
   type LevelSet,
 } from '@/lib/activities';
@@ -116,6 +117,19 @@ describe('Home tile visibility', () => {
   it('visibleActivities drops the hidden ones and keeps Home order', () => {
     expect(visibleActivities(['pumping', 'feeding'])).toEqual(['sleep', 'diaper', 'tummy', 'bath', 'temperature', 'medication']);
     expect(visibleActivities([])).toEqual(ALL_ACTIVITIES);
+  });
+
+  it('timerLabel shows the note head for a named note timer, truncated past 40 chars', () => {
+    expect(timerLabel({ saveAs: 'note', name: 'Dentist appointment' })).toBe('Dentist appointment');
+    const long = 'a'.repeat(60);
+    const out = timerLabel({ saveAs: 'note', name: long });
+    expect(out.length).toBe(40);
+    expect(out.endsWith('\u2026')).toBe(true);
+  });
+
+  it('timerLabel falls back to the activity label for unnamed notes and other activities', () => {
+    expect(timerLabel({ saveAs: 'note', name: '   ' })).toBe('Note');
+    expect(timerLabel({ saveAs: 'sleep', name: 'Sleep' })).toBe('Sleep');
   });
 
   it('sanitizeHiddenActivities keeps known tiles once each, in Home order', () => {
