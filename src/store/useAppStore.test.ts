@@ -567,6 +567,8 @@ beforeEach(() => {
     napWindowStartMin: 420,
     napWindowEndMin: 1140,
     hiddenActivities: [],
+    autoRefreshEnabled: false,
+    autoRefreshIntervalSec: 60,
   });
 });
 
@@ -9392,6 +9394,55 @@ describe('nap-window persistence', () => {
     await s().hydrate();
     expect(s().napWindowStartMin).toBe(420); // untouched default
     expect(s().napWindowEndMin).toBe(1230);
+  });
+});
+
+describe('auto-refresh persistence', () => {
+  it('boots with auto-refresh off and the default interval', () => {
+    expect(s().autoRefreshEnabled).toBe(false);
+    expect(s().autoRefreshIntervalSec).toBe(60);
+  });
+
+  it('setAutoRefreshEnabled updates and persists the flag', () => {
+    s().setAutoRefreshEnabled(true);
+    expect(s().autoRefreshEnabled).toBe(true);
+    expect(savePrefs).toHaveBeenCalledWith({ autoRefreshEnabled: true });
+  });
+
+  it('setAutoRefreshInterval clamps before storing and persisting', () => {
+    s().setAutoRefreshInterval(5);
+    expect(s().autoRefreshIntervalSec).toBe(10);
+    expect(savePrefs).toHaveBeenCalledWith({ autoRefreshIntervalSec: 10 });
+    s().setAutoRefreshInterval(999999);
+    expect(s().autoRefreshIntervalSec).toBe(3600);
+    expect(savePrefs).toHaveBeenCalledWith({ autoRefreshIntervalSec: 3600 });
+    s().setAutoRefreshInterval(NaN);
+    expect(s().autoRefreshIntervalSec).toBe(60);
+    expect(savePrefs).toHaveBeenCalledWith({ autoRefreshIntervalSec: 60 });
+  });
+
+  it('hydrate applies persisted auto-refresh prefs', async () => {
+    h.prefs = { autoRefreshEnabled: true, autoRefreshIntervalSec: 120 };
+    vi.mocked(loadConnection).mockResolvedValueOnce(null);
+    await s().hydrate();
+    expect(s().autoRefreshEnabled).toBe(true);
+    expect(s().autoRefreshIntervalSec).toBe(120);
+  });
+
+  it('hydrate clamps a persisted interval from outside the range', async () => {
+    h.prefs = { autoRefreshIntervalSec: 1 };
+    vi.mocked(loadConnection).mockResolvedValueOnce(null);
+    await s().hydrate();
+    expect(s().autoRefreshIntervalSec).toBe(10);
+  });
+
+  it('hydrate leaves auto-refresh alone when nothing was persisted', async () => {
+    h.prefs = {};
+    vi.mocked(loadConnection).mockResolvedValueOnce(null);
+    useAppStore.setState({ autoRefreshEnabled: true, autoRefreshIntervalSec: 300 });
+    await s().hydrate();
+    expect(s().autoRefreshEnabled).toBe(true);
+    expect(s().autoRefreshIntervalSec).toBe(300);
   });
 });
 

@@ -77,6 +77,11 @@ describe('prefs persistence', () => {
     expect(await loadPrefs()).toEqual({ hiddenActivities: ['pumping', 'bath'] });
   });
 
+  it('round-trips the auto-refresh prefs, including a false flag a truthy guard would drop', async () => {
+    await savePrefs({ autoRefreshEnabled: false, autoRefreshIntervalSec: 30 });
+    expect(await loadPrefs()).toEqual({ autoRefreshEnabled: false, autoRefreshIntervalSec: 30 });
+  });
+
   it('a later save overwrites the same field but keeps the others', async () => {
     await savePrefs({ themeMode: 'light', unitSystem: 'imperial' });
     await savePrefs({ unitSystem: 'metric' });
