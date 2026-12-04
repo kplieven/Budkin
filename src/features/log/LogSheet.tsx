@@ -17,7 +17,7 @@ import { ACTIVITY_LABEL, DIAPER_LEVELS, DURATION_SHORTCUTS, INTAKE_LEVELS, allow
 import { hexA } from '@/lib/color';
 import { fmtClock } from '@/lib/format';
 import { eligibleTargetChildren, sheetTargetIds, targetChildrenLabel } from '@/lib/logTargets';
-import { DEFAULT_TEMPERATURE, fmtValue, unitLabel } from '@/lib/units';
+import { DEFAULT_TEMPERATURE } from '@/lib/units';
 import { fontFamily } from '@/theme/fonts';
 import { SOLID_COLORS } from '@/theme/tokens';
 import { useAppStore, visibleTags } from '@/store/useAppStore';
@@ -227,50 +227,27 @@ function FieldLabel({ children, hint }: { children: string; hint?: string }) {
 }
 
 /**
- * Decimal temperature reading. The Stepper is integer-only and LevelScale has three
- * fixed steps, so neither fits 37.4. Local text state holds the raw string so a
- * trailing "." while typing "37." isn't dropped. The value is in the user's units as
- * stored; the units setting only picks the label. Conditionally rendered, so it re-seeds
- * from the store on every open.
+ * Decimal temperature reading: the same stepper as the feed amount, ten times finer at
+ * 0.1 per press, and the reading is still tappable to type 37.4 straight in. The value
+ * is in the user's units as stored; the units setting only picks the label.
+ * Conditionally rendered, so it re-seeds from the store on every open.
  */
-function TemperatureField({ value, color, onChange }: { value?: number; color: string; onChange: (v?: number) => void }) {
-  const t = useTheme();
+function TemperatureField({ value, color, onChange }: { value: number; color: string; onChange: (v: number) => void }) {
   const unitSystem = useAppStore((s) => s.unitSystem);
-  const [text, setText] = useState(value != null ? fmtValue(value) : '');
-  const [focused, setFocused] = useState(false);
+  const adjustTemperature = useAppStore((s) => s.adjustTemperature);
   return (
     <>
       <FieldLabel>Temperature</FieldLabel>
-      <View
-        style={{
-          flexDirection: 'row',
-          alignItems: 'center',
-          gap: 10,
-          backgroundColor: t.surface,
-          borderWidth: 1.5,
-          borderColor: focused ? color : t.line,
-          borderRadius: 16,
-          paddingHorizontal: 16,
-          marginBottom: 16,
-        }}
-      >
-        <TextInput
-          value={text}
-          onFocus={() => setFocused(true)}
-          onBlur={() => setFocused(false)}
-          onChangeText={(v) => {
-            setText(v);
-            const n = parseFloat(v.replace(',', '.'));
-            onChange(Number.isNaN(n) ? undefined : n);
-          }}
-          placeholder={DEFAULT_TEMPERATURE[unitSystem].toFixed(1)}
-          placeholderTextColor={t.faint}
-          keyboardType="decimal-pad"
-          style={{ flex: 1, height: 60, fontSize: 30, fontFamily: fontFamily(800), color: t.text, ...noFocusRing }}
+      <View style={{ marginBottom: 16 }}>
+        <Stepper
+          kind="temperature"
+          value={value}
+          system={unitSystem}
+          color={color}
+          onMinus={() => adjustTemperature(-1)}
+          onPlus={() => adjustTemperature(1)}
+          onChange={onChange}
         />
-        <Txt weight={600} size={16} color={t.dim}>
-          {unitLabel('temperature', unitSystem)}
-        </Txt>
       </View>
     </>
   );
@@ -698,6 +675,7 @@ export function LogSheet() {
                 <FieldLabel>Amount (optional)</FieldLabel>
                 <View style={{ marginBottom: 16 }}>
                   <Stepper
+                    kind="volume"
                     value={te.amount ?? 0}
                     system={unitSystem}
                     color={color}
@@ -846,6 +824,7 @@ export function LogSheet() {
             <FieldLabel>Amount</FieldLabel>
             <View style={{ marginBottom: 16 }}>
               <Stepper
+                kind="volume"
                 value={te.amount ?? 0}
                 system={unitSystem}
                 color={color}
@@ -884,7 +863,11 @@ export function LogSheet() {
 
         {/* a decimal reading with a °C unit */}
         {type === 'temperature' && (
-          <TemperatureField value={te.temperature} color={color} onChange={(v) => setTE({ temperature: v })} />
+          <TemperatureField
+            value={te.temperature ?? DEFAULT_TEMPERATURE[unitSystem]}
+            color={color}
+            onChange={(v) => setTE({ temperature: v })}
+          />
         )}
 
         {/* medication field: in confirm mode, a read-only treatment summary

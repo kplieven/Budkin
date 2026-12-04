@@ -726,6 +726,31 @@ describe('adjustAmount (stepper presses step in the user units)', () => {
   });
 });
 
+describe('adjustTemperature (stepper presses move by a tenth of a degree)', () => {
+  afterEach(() => useAppStore.setState({ unitSystem: 'metric' }));
+
+  it('metric: a press moves the stored reading by 0.1 °C', () => {
+    useAppStore.setState({ unitSystem: 'metric' });
+    s().openSheet('temperature');
+    expect(s().te.temperature).toBe(37); // the default already sits on the 0.1 grid
+    s().adjustTemperature(1);
+    expect(s().te.temperature).toBe(37.1);
+    s().adjustTemperature(-1);
+    s().adjustTemperature(-1);
+    expect(s().te.temperature).toBe(36.9);
+  });
+
+  it('imperial: a press moves the stored number by 0.1 °F, unconverted', () => {
+    useAppStore.setState({ unitSystem: 'imperial' });
+    s().openSheet('temperature');
+    expect(s().te.temperature).toBe(98.6);
+    s().adjustTemperature(1);
+    expect(s().te.temperature).toBe(98.7);
+    s().adjustTemperature(-1);
+    expect(s().te.temperature).toBe(98.6);
+  });
+});
+
 describe('new sheets seed amounts in the user units', () => {
   afterEach(() => useAppStore.setState({ unitSystem: 'metric' }));
 

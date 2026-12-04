@@ -94,7 +94,7 @@ import { loadTimers, saveTimers } from '@/data/timers';
 import { loadBathRhythms, saveBathRhythms } from '@/data/bathRhythm';
 import { anchorChildId, isEligibleTarget, sheetTargetIds, targetChildrenLabel } from '@/lib/logTargets';
 import { MILESTONE_BY_KEY } from '@/lib/milestones';
-import { DEFAULT_PUMP_AMOUNT, DEFAULT_TEMPERATURE, stepVolume, type UnitSystem } from '@/lib/units';
+import { DEFAULT_PUMP_AMOUNT, DEFAULT_TEMPERATURE, stepTemperature, stepVolume, type UnitSystem } from '@/lib/units';
 import type { WashKind } from '@/lib/wash';
 import {
   activeTreatmentsForChildToday,
@@ -423,6 +423,9 @@ interface AppActions {
   /** One press of the amount stepper: +1 or -1 step in the user's units (10 ml
    *  metric, 0.5 fl oz imperial). */
   adjustAmount: (dir: 1 | -1) => void;
+  /** One press of the temperature stepper: +1 or -1 tenth of a degree, in the user's
+   *  units. A sheet with no reading yet starts from the default. */
+  adjustTemperature: (dir: 1 | -1) => void;
   toggleWet: () => void;
   toggleSolid: () => void;
   setWash: (wash: WashKind) => void;
@@ -3405,6 +3408,13 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }),
   adjustAmount: (dir) =>
     set((s) => ({ te: { ...s.te, amount: stepVolume(s.te.amount ?? 0, dir, s.unitSystem) } })),
+  adjustTemperature: (dir) =>
+    set((s) => ({
+      te: {
+        ...s.te,
+        temperature: stepTemperature(s.te.temperature ?? DEFAULT_TEMPERATURE[s.unitSystem], dir),
+      },
+    })),
   toggleWet: () => set((s) => ({ te: { ...s.te, wet: !s.te.wet } })),
   toggleSolid: () => set((s) => ({ te: { ...s.te, solid: !s.te.solid } })),
   // `washEdited` because this seed is CHILD-scoped and gets recomputed when the
