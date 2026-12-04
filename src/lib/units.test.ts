@@ -6,6 +6,7 @@ import {
   fmtValue,
   fromMetric,
   resolveInput,
+  stepTemperature,
   stepVolume,
   unitLabel,
   type UnitSystem,
@@ -137,6 +138,38 @@ describe('stepVolume (stepper presses on the stored number)', () => {
       oz = stepVolume(oz, -1, 'imperial');
       expect(oz).toBe(i * 0.5);
     }
+  });
+});
+
+describe('stepTemperature (temperature presses on the stored number)', () => {
+  it('moves a tenth of a degree per press, in the user units', () => {
+    expect(stepTemperature(37, 1)).toBe(37.1);
+    expect(stepTemperature(37, -1)).toBe(36.9);
+    expect(stepTemperature(98.6, 1)).toBe(98.7);
+    expect(stepTemperature(98.6, -1)).toBe(98.5);
+  });
+
+  it('repeated presses stay on clean tenths', () => {
+    let c = 37;
+    for (let i = 1; i <= 20; i++) {
+      c = stepTemperature(c, 1);
+      expect(c).toBeCloseTo(37 + i / 10, 9);
+    }
+    for (let i = 19; i >= 0; i--) {
+      c = stepTemperature(c, -1);
+      expect(c).toBeCloseTo(37 + i / 10, 9);
+    }
+  });
+
+  it('snaps an off-grid reading onto the grid, always moving in the pressed direction', () => {
+    // A typed 37.42 latches onto 37.4 / 37.5 rather than drifting by a raw tenth.
+    expect(stepTemperature(37.42, 1)).toBe(37.5);
+    expect(stepTemperature(37.42, -1)).toBe(37.4);
+  });
+
+  it('clamps at zero instead of going negative', () => {
+    expect(stepTemperature(0, -1)).toBe(0);
+    expect(stepTemperature(0.05, -1)).toBe(0);
   });
 });
 
