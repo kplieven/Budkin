@@ -47,6 +47,7 @@ import { matchServerChild, uploadUnsynced, type UploadDeps } from '@/data/sync';
 import { ApiError, isHiddenTag, normalizeServerUrl } from '@/api/client';
 import { nextChildColor } from '@/lib/color';
 import { olderHistorySince, recentHistorySince } from '@/lib/historyRange';
+import { AUTO_REFRESH_INTERVAL_DEFAULT_SEC, clampAutoRefreshIntervalSec } from '@/lib/autoRefresh';
 import { DEMO_TAGS } from '@/data/seed';
 import { clearAdoptTarget, loadAdoptTarget, saveAdoptTarget } from '@/data/adoptTarget';
 import {
@@ -198,6 +199,12 @@ interface AppState {
   /** Home tiles switched off on this device. Also trims the Timers save-as row and
    *  pauses that activity's reminders; History and deep links ignore it. */
   hiddenActivities: ActivityType[];
+  /** Periodic server pull while the app stays in the foreground (kiosk use), so
+   *  changes made on another device still appear. Off by default; see
+   *  src/app/useAutoRefresh.ts. */
+  autoRefreshEnabled: boolean;
+  /** Seconds between auto-refresh pulls; clamped by clampAutoRefreshIntervalSec. */
+  autoRefreshIntervalSec: number;
   /** effective offline flag = manual override OR no network */
   offline: boolean;
   /** real network reachability (from expo-network) */
@@ -311,6 +318,8 @@ interface AppActions {
     value: boolean,
   ) => void;
   setPumpingInterval: (minutes: number) => void;
+  setAutoRefreshEnabled: (on: boolean) => void;
+  setAutoRefreshInterval: (sec: number) => void;
   setNapWindow: (startMin: number, endMin: number) => void;
   setRhythmOriginHour: (hour: number) => void;
   setRhythmLayer: (layer: 'sleep' | 'feeds' | 'diapers', on: boolean) => void;
@@ -1370,6 +1379,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
   rhythmShowFeeds: true,
   rhythmShowDiapers: true,
   hiddenActivities: [],
+  autoRefreshEnabled: false,
+  autoRefreshIntervalSec: AUTO_REFRESH_INTERVAL_DEFAULT_SEC,
   offline: false,
   networkOnline: true,
   simulateOffline: false,
@@ -1470,6 +1481,15 @@ export const useAppStore = create<AppStore>((set, get) => ({
   setPumpingInterval: (minutes) => {
     set({ pumpingIntervalMin: minutes });
     void savePrefs({ pumpingIntervalMin: minutes });
+  },
+  setAutoRefreshEnabled: (on) => {
+    set({ autoRefreshEnabled: on });
+    void savePrefs({ autoRefreshEnabled: on });
+  },
+  setAutoRefreshInterval: (sec) => {
+    const clamped = clampAutoRefreshIntervalSec(sec);
+    set({ autoRefreshIntervalSec: clamped });
+    void savePrefs({ autoRefreshIntervalSec: clamped });
   },
   setBathRhythm: (childId, patch) => {
     // The child's current rhythm is the fallback, so a patch touching one axis cannot
@@ -1584,6 +1604,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
     if (prefs.rhythmShowFeeds != null) set({ rhythmShowFeeds: prefs.rhythmShowFeeds });
     if (prefs.rhythmShowDiapers != null) set({ rhythmShowDiapers: prefs.rhythmShowDiapers });
     if (prefs.hiddenActivities != null) set({ hiddenActivities: sanitizeHiddenActivities(prefs.hiddenActivities) });
+    if (prefs.autoRefreshEnabled != null) set({ autoRefreshEnabled: prefs.autoRefreshEnabled });
+    if (prefs.autoRefreshIntervalSec != null)
+      set({ autoRefreshIntervalSec: clampAutoRefreshIntervalSec(prefs.autoRefreshIntervalSec) });
     set({ answeredMilestonePrompts: await loadMilestonePrompts() });
     set({ bathRhythms: await loadBathRhythms() });
     // Loaded unconditionally: treatments are user data that survives disconnect.
