@@ -108,7 +108,10 @@ export function visibleActivities(hidden: readonly ActivityType[]): ActivityType
 }
 
 /** The dashboard's top status strip covers these three activities, in this order. */
-export const STATUS_ACTIVITIES: readonly ActivityType[] = ['feeding', 'sleep', 'diaper'];
+export const STATUS_ACTIVITIES = ['feeding', 'sleep', 'diaper'] as const;
+
+/** An activity the status strip can show; anything else is a type error on the tiles. */
+export type StatusActivity = (typeof STATUS_ACTIVITIES)[number];
 
 /** The status-strip tiles still shown: hiding a Home tile hides its stat too. */
 export function visibleStatusActivities(hidden: readonly ActivityType[]): ActivityType[] {
