@@ -54,6 +54,15 @@ export function TimeAdjuster({ mode, value, now, color, onChange, showRelative =
     }
   };
 
+  const handleTextChange = (v: string) => {
+    setText(v);
+    // selectTextOnFocus leaves the old value selected after the focus clear, which
+    // swallows the FIRST typed digit ("2050" comes out as "050"). Moving the caret to
+    // the end on every keystroke fixes that while keeping the base app's first-focus
+    // caret behaviour (whole value selected).
+    inputRef.current?.setNativeProps({ selection: { start: v.length, end: v.length } });
+  };
+
   const step = (deltaMin: number) => {
     setText(null);
     if (mode === 'clock') onChange(Math.min(now, value + deltaMin * 60000));
@@ -103,14 +112,7 @@ export function TimeAdjuster({ mode, value, now, color, onChange, showRelative =
         ref={inputRef}
         value={text ?? display}
         onFocus={() => setText('')}
-        onChangeText={(v) => {
-          setText(v);
-          // selectTextOnFocus leaves the old value selected after the focus clear, which
-          // makes the NEXT digit replace the first one typed ("2050" never accumulates).
-          // Moving the caret to the end on every keystroke fixes that while keeping the
-          // base app's first-focus caret behaviour (whole value selected).
-          inputRef.current?.setNativeProps({ selection: { start: v.length, end: v.length } });
-        }}
+        onChangeText={handleTextChange}
         // While editing, keep the caret pinned to the end of the typed text.
         selection={text != null ? { start: text.length, end: text.length } : undefined}
         onBlur={() => text != null && commitText(text)}
