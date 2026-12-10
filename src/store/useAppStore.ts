@@ -1064,14 +1064,6 @@ function mirrorTimerEdit(get: Get, timer: Timer): void {
   }
 }
 
-/** Leaving "still ongoing" on a FRESH sheet with an untouched start: drop the pin
- *  setOngoing made so start derives from end - lasted again, the reverse of going
- *  live. A start the user edited keeps its pin, and so does an entry/timer edit,
- *  whose pinned start is the record's own, not setOngoing's. */
-function isFreshOngoing(te: TimeEntryState, editingId: string | null, fromTimerId: string | null): boolean {
-  return Boolean(te.ongoing) && !te.startEdited && !editingId && !fromTimerId;
-}
-
 /** Where a "still ongoing" interval actually started. On an EDIT the logged entry's own
  *  `start` is the only exact answer: `openEdit` pins the end plus a duration ROUNDED to
  *  whole minutes, so the rounding alone can move a derived start by half a minute. */
