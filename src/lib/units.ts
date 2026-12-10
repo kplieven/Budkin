@@ -82,14 +82,27 @@ export const DEFAULT_TEMPERATURE: Record<UnitSystem, number> = { metric: 37.0, i
 // instead of snapping in place.
 const GRID_EPS = 1e-9;
 
+// One press of the temperature stepper, in the user's units: a tenth of a degree,
+// which is as fine as a reading on either scale is worth recording.
+export const TEMPERATURE_STEP = 0.1;
+
 /**
  * Snapping to the grid makes repeated presses land on round numbers even from an
  * off-grid start such as a typed 137 ml, and recomputing from the stored value each
  * press keeps float error from accumulating.
  */
-export function stepVolume(amount: number, dir: 1 | -1, system: UnitSystem): number {
-  const step = VOLUME_STEP[system];
-  const grid = amount / step;
+function stepOnGrid(value: number, step: number, dir: 1 | -1): number {
+  const grid = value / step;
   const next = dir > 0 ? Math.floor(grid + GRID_EPS) + 1 : Math.ceil(grid - GRID_EPS) - 1;
   return Math.max(0, next * step);
+}
+
+export function stepVolume(amount: number, dir: 1 | -1, system: UnitSystem): number {
+  return stepOnGrid(amount, VOLUME_STEP[system], dir);
+}
+
+/** One press of the temperature stepper. Rounded back to a tenth because 37.3 - 0.1
+ *  in floats is 37.199999999999996, which would leak into every later press. */
+export function stepTemperature(value: number, dir: 1 | -1): number {
+  return Math.round(stepOnGrid(value, TEMPERATURE_STEP, dir) * 10) / 10;
 }

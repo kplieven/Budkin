@@ -10,6 +10,9 @@ import { useTheme } from '@/theme/useTheme';
 import { fmtValue, unitLabel, type UnitSystem } from '@/lib/units';
 
 interface StepperProps {
+  /** Which unit the number is in: it picks the label only, plus how many decimals the
+   *  reading holds when it sits on the step grid (a temperature keeps its tenth). */
+  kind: 'volume' | 'temperature';
   /** The amount as stored, already in the user's units: `system` only picks the label. */
   value: number;
   system: UnitSystem;
@@ -21,14 +24,18 @@ interface StepperProps {
   color: string;
 }
 
-export function Stepper({ value, system, onMinus, onPlus, onChange, color }: StepperProps) {
+export function Stepper({ kind, value, system, onMinus, onPlus, onChange, color }: StepperProps) {
   const t = useTheme();
   const [text, setText] = useState<string | null>(null); // null = not editing
-  const unit = unitLabel('volume', system);
-  // Imperial steps by halves, so hold one decimal to keep 3.0 / 3.5 / 4.0 an even
-  // column; anything finer, such as a typed 3.25, shows in full.
+  const unit = unitLabel(kind, system);
+  const fieldLabel = kind === 'temperature' ? 'Temperature' : 'Amount';
+  // Imperial volume steps by halves and a temperature by tenths, so hold one decimal to
+  // keep 3.0 / 3.5 / 4.0 and 37.3 / 37.4 an even column; anything finer, such as a typed
+  // 3.25 or 37.45, shows in full. Metric volume is whole millilitres already.
+  const decimals = kind === 'temperature' || system === 'imperial' ? 1 : 0;
+  const scale = 10 ** decimals;
   const display =
-    system === 'imperial' && Number.isInteger(value * 10) ? value.toFixed(1) : fmtValue(value);
+    Math.abs(Math.round(value * scale) / scale - value) < 1e-9 ? value.toFixed(decimals) : fmtValue(value);
 
   // The ± buttons are the fast path but a poor one for a 137 ml bottle, so the
   // reading itself is an input: tap it and type the amount in the shown unit.
@@ -76,7 +83,7 @@ export function Stepper({ value, system, onMinus, onPlus, onChange, color }: Ste
         <Tappable
           onPress={() => setText('')}
           accessibilityRole="button"
-          accessibilityLabel={`Amount ${display} ${unit}. Tap to type`}
+          accessibilityLabel={`${fieldLabel} ${display} ${unit}. Tap to type`}
           style={{ flex: 1, height: 48, justifyContent: 'center', cursor: 'pointer' }}
         >
           {/* The baseline row needs its own box. Baseline alignment pins the text to
@@ -103,7 +110,7 @@ export function Stepper({ value, system, onMinus, onPlus, onChange, color }: Ste
           inputMode="decimal"
           keyboardType="decimal-pad"
           returnKeyType="done"
-          accessibilityLabel={`Amount in ${unit}`}
+          accessibilityLabel={`${fieldLabel} in ${unit}`}
           style={{
             flex: 1,
             // Without it the web <input>'s intrinsic size wins the row's min-width
