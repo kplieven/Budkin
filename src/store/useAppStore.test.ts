@@ -571,6 +571,8 @@ beforeEach(() => {
 });
 
 const s = () => useAppStore.getState();
+// Captured at module load, before any beforeEach/setState: the store's real default.
+const INITIAL_THEME_MODE = useAppStore.getState().themeMode;
 
 /** Branch-level invariant: whenever hydrate/refresh/adopt leaves `children` non-empty,
  *  `selectedChildId` must name one of them. Guards against a server-space id being used
@@ -6970,18 +6972,15 @@ describe('insights slice', () => {
 });
 
 describe('theme persistence', () => {
-  it('toggleTheme persists the new mode via savePrefs', () => {
-    useAppStore.setState({ themeMode: 'dark' });
-    s().toggleTheme();
-    expect(s().themeMode).toBe('light');
-    expect(savePrefs).toHaveBeenCalledWith({ themeMode: 'light' });
+  it('defaults to the system theme (captured before any test mutates the store)', () => {
+    expect(INITIAL_THEME_MODE).toBe('system');
   });
 
-  it('toggling back to dark persists dark too', () => {
-    useAppStore.setState({ themeMode: 'light' });
-    s().toggleTheme();
-    expect(s().themeMode).toBe('dark');
-    expect(savePrefs).toHaveBeenCalledWith({ themeMode: 'dark' });
+  it('setThemeMode persists the chosen mode, including system', () => {
+    useAppStore.setState({ themeMode: 'dark' });
+    s().setThemeMode('system');
+    expect(s().themeMode).toBe('system');
+    expect(savePrefs).toHaveBeenCalledWith({ themeMode: 'system' });
   });
 
   it('hydrate applies a persisted themeMode', async () => {
@@ -6998,6 +6997,22 @@ describe('theme persistence', () => {
     useAppStore.setState({ themeMode: 'dark' });
     await s().hydrate();
     expect(s().themeMode).toBe('dark');
+  });
+
+  it("hydrate applies a persisted 'system' themeMode", async () => {
+    h.prefs = { themeMode: 'system' };
+    vi.mocked(loadConnection).mockResolvedValueOnce(null);
+    useAppStore.setState({ themeMode: 'dark' });
+    await s().hydrate();
+    expect(s().themeMode).toBe('system');
+  });
+
+  it('hydrate ignores a corrupted persisted themeMode', async () => {
+    h.prefs = { themeMode: 'blue' as never };
+    vi.mocked(loadConnection).mockResolvedValueOnce(null);
+    useAppStore.setState({ themeMode: 'light' });
+    await s().hydrate();
+    expect(s().themeMode).toBe('light');
   });
 
   it('hydrate applies a persisted theme for a demo connection too', async () => {
