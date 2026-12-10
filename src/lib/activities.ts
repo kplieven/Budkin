@@ -107,6 +107,17 @@ export function visibleActivities(hidden: readonly ActivityType[]): ActivityType
   return ALL_ACTIVITIES.filter((a) => !hidden.includes(a));
 }
 
+/** The dashboard's top status strip covers these three activities, in this order. */
+export const STATUS_ACTIVITIES = ['feeding', 'sleep', 'diaper'] as const;
+
+/** An activity the status strip can show; anything else is a type error on the tiles. */
+export type StatusActivity = (typeof STATUS_ACTIVITIES)[number];
+
+/** The status-strip tiles still shown: hiding a Home tile hides its stat too. */
+export function visibleStatusActivities(hidden: readonly ActivityType[]): ActivityType[] {
+  return STATUS_ACTIVITIES.filter((a) => !hidden.includes(a));
+}
+
 /**
  * Activities a twin household can log for several children in one save, each getting its
  * own entry. An allow-list, so an activity added later has to be argued onto it rather
