@@ -7,7 +7,7 @@ import { Tappable } from '@/components/press';
 import { PulsingDot } from '@/components/PulsingDot';
 import { SyncBadge } from '@/components/SyncBadge';
 import { Txt } from '@/components/Txt';
-import { ACTIVITY_LABEL, visibleActivities, visibleStatusActivities } from '@/lib/activities';
+import { ACTIVITY_LABEL, visibleActivities, visibleStatusActivities, type StatusActivity } from '@/lib/activities';
 import { hexA } from '@/lib/color';
 import { ExpectingCard } from '@/features/dashboard/ExpectingCard';
 import { NoChildCard } from '@/features/dashboard/NoChildCard';
@@ -170,16 +170,16 @@ export function DashboardContent({ layout }: { layout: 'phone' | 'desktop' }) {
 
   // One status tile per activity, keyed so the strip follows the Home-tile visibility:
   // hiding "Sleep" in Settings hides the Sleep stat too (see visibleStatusActivities).
-  const status = [
+  const status: { activity: StatusActivity; label: string; color: string; value: string; sub: string }[] = [
     {
-      activity: 'feeding' as const,
+      activity: 'feeding',
       label: 'Fed',
       color: t.activity.feeding,
       value: lastFeedAgo != null ? fmtAgoShort(lastFeedAgo) : '—',
       sub: lastFeedAgo != null ? `ago · ${fedSide ?? ''}` : 'no feeds',
     },
     {
-      activity: 'sleep' as const,
+      activity: 'sleep',
       // Always the day's running total, never just the current nap, and no "—"
       // empty state: a real zero is the answer to "how much sleep today".
       label: 'Sleep',
@@ -188,7 +188,7 @@ export function DashboardContent({ layout }: { layout: 'phone' | 'desktop' }) {
       sub: daySinceLabel,
     },
     {
-      activity: 'diaper' as const,
+      activity: 'diaper',
       label: 'Diaper',
       color: t.activity.diaper,
       value: diaperAgo != null ? fmtAgoShort(diaperAgo) : '—',
