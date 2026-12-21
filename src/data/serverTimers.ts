@@ -95,12 +95,68 @@ export function serverTimerToTimer(
   };
 }
 
+function sameTags(a: string[] | undefined, b: string[] | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.length === b.length && a.every((v, i) => v === b[i]);
+}
+
+/** Field-by-field equality for a running Timer, comparing `tags` by element. */
+export function sameTimer(a: Timer, b: Timer | undefined): boolean {
+  if (b === undefined) return false;
+  if (a === b) return true;
+  for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) {
+    if (k === 'tags') {
+      if (!sameTags(a.tags, b.tags)) return false;
+    } else if (a[k as keyof Timer] !== b[k as keyof Timer]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export interface ReconcileTimersOptions {
+  /** Server timer ids being deleted locally (in-flight DELETE, deleted during this
+   *  refresh, or queued offline in pendingOps) so a stale GET cannot resurrect them. */
+  deletedServerIds?: ReadonlySet<number>;
+  /** Server timer ids carrying an un-landed local edit (in-flight PATCH, edited during
+   *  this refresh, or queued offline in pendingOps) so a stale GET cannot revert them. */
+  editedServerIds?: ReadonlySet<number>;
+}
+
 /** The server is authoritative for timers that carry a serverId, but local-only
- *  fields (notes/tags, never sent to the server) and not-yet-pushed local timers
- *  (serverId == null) are preserved. */
-export function reconcileTimers(local: Timer[], server: Timer[]): Timer[] {
+ *  fields (notes/tags, never sent to the server), not-yet-pushed local timers
+ *  (serverId == null), and mutations written after `localBefore` was captured are
+ *  preserved so a stale GET cannot drop, revert, or resurrect them. */
+export function reconcileTimers(
+  local: Timer[],
+  server: Timer[],
+  localBefore: Timer[] = local,
+  opts?: ReconcileTimersOptions,
+): Timer[] {
   const serverById = new Map<number, Timer>();
   for (const t of server) if (t.serverId != null) serverById.set(t.serverId, t);
+
+  const beforeById = new Map<string, Timer>();
+  for (const t of localBefore) beforeById.set(t.id, t);
+
+  const localIds = new Set<string>();
+  const localServerIds = new Set<number>();
+  for (const t of local) {
+    localIds.add(t.id);
+    if (t.serverId != null) localServerIds.add(t.serverId);
+  }
+
+  // Any synced timer present before the fetch that was removed locally mid-fetch must not
+  // be resurrected by the pre-removal GET response.
+  const removedServerIds = new Set<number>();
+  for (const b of localBefore) {
+    if (b.serverId != null && !localIds.has(b.id) && !localServerIds.has(b.serverId)) {
+      removedServerIds.add(b.serverId);
+    }
+  }
+  const deletedServerIds = opts?.deletedServerIds;
+  const editedServerIds = opts?.editedServerIds;
 
   const out: Timer[] = [];
   const matched = new Set<number>();
@@ -109,14 +165,32 @@ export function reconcileTimers(local: Timer[], server: Timer[]): Timer[] {
       out.push(l); // pending push
       continue;
     }
+    const before = beforeById.get(l.id);
     const s = serverById.get(l.serverId);
-    if (!s) continue; // stopped/discarded elsewhere
+    if (!s) {
+      // If this serverId was NOT already stamped before the fetch (created mid-fetch with
+      // POST beating this GET, or previously unsynced and stamped mid-fetch), the GET
+      // predates the POST — keep it instead of treating it as stopped elsewhere.
+      if (before?.serverId !== l.serverId) out.push(l);
+      continue;
+    }
     matched.add(l.serverId);
+    if (!sameTimer(l, before) || editedServerIds?.has(l.serverId)) {
+      out.push(l);
+      continue;
+    }
     // Server wins for structural fields + start; local notes/tags are preserved.
     out.push({ ...s, id: l.id, notes: l.notes, tags: l.tags });
   }
   for (const s of server) {
-    if (s.serverId != null && !matched.has(s.serverId)) out.push(s);
+    if (
+      s.serverId != null &&
+      !matched.has(s.serverId) &&
+      !removedServerIds.has(s.serverId) &&
+      !deletedServerIds?.has(s.serverId)
+    ) {
+      out.push(s);
+    }
   }
   return out;
 }

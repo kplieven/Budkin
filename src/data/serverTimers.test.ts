@@ -117,4 +117,42 @@ describe('reconcileTimers', () => {
   it('adds a server timer with no local match', () => {
     expect(reconcileTimers([], [srv(9)])).toEqual([srv(9)]);
   });
+
+  it('keeps a newly created timer whose POST stamped serverId before a stale GET returned []', () => {
+    const midFetch = srv(42, { id: 't-new' });
+    expect(reconcileTimers([midFetch], [], [])).toEqual([midFetch]);
+  });
+
+  it('keeps a previously unsynced timer stamped mid-fetch before a stale GET returned []', () => {
+    const before: Timer = { id: 't-local', activity: 'sleep', saveAs: 'sleep', name: 'Sleep', start: 0, childId: 'c1' };
+    const stamped = srv(42, { id: 't-local' });
+    expect(reconcileTimers([stamped], [], [before])).toEqual([stamped]);
+  });
+
+  it('still drops a timer already synced before the fetch when absent from the server', () => {
+    const existing = srv(5, { id: 't-old' });
+    expect(reconcileTimers([existing], [], [existing])).toEqual([]);
+  });
+
+  it('does not resurrect a synced timer removed locally mid-fetch when stale GET still includes it', () => {
+    const existing = srv(7, { id: 't-old' });
+    expect(reconcileTimers([], [srv(7)], [existing])).toEqual([]);
+  });
+
+  it('keeps a local edit made mid-fetch when a stale GET returns the pre-edit server copy', () => {
+    const before = srv(7, { id: 't-old', saveAs: 'feeding', name: 'Feeding', start: 100 });
+    const edited = srv(7, { id: 't-old', saveAs: 'sleep', name: 'Sleep', start: 100 });
+    const staleServer = srv(7, { saveAs: 'feeding', name: 'Feeding', start: 100 });
+    expect(reconcileTimers([edited], [staleServer], [before])).toEqual([edited]);
+  });
+
+  it('honors deletedServerIds and editedServerIds from pending/in-flight mutations', () => {
+    const edited = srv(8, { id: 't-8', saveAs: 'sleep', name: 'Sleep' });
+    const server = [srv(7), srv(8, { saveAs: 'feeding', name: 'Feeding' })];
+    const out = reconcileTimers([edited], server, [edited], {
+      deletedServerIds: new Set([7]),
+      editedServerIds: new Set([8]),
+    });
+    expect(out).toEqual([edited]);
+  });
 });

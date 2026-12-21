@@ -21,6 +21,7 @@ import { DEMO_TAGS } from '@/data/seed';
 import { loadConnection, saveConnection } from '@/data/storage';
 import {
   deleteEntryFromServer,
+  deleteTimerFromServer,
   loadFromServer,
   loadNotesForChild,
   loadInsightsHistory,
@@ -28,9 +29,11 @@ import {
   loadTagsFromServer,
   pushChildToServer,
   pushEntryToServer,
+  pushTimerToServer,
   serverHasData,
   updateChildOnServer,
   updateEntryOnServer,
+  updateTimerOnServer,
 } from '@/data/repository';
 import { matchServerChild, uploadUnsynced } from '@/data/sync';
 import { savePrefs } from '@/data/prefs';
@@ -6179,6 +6182,745 @@ describe('refresh timer reconcile (widget writes timers out-of-band)', () => {
     await useAppStore.getState().refresh();
     expect(useAppStore.getState().offline).toBe(true);
     expect(useAppStore.getState().timers).toEqual([]);
+  });
+});
+
+describe('timer lifecycle races during an in-flight refresh', () => {
+  const mira: Child = { id: 'localMira', serverId: 1, first: 'Mira', last: '', birth: NOW - 200 * 86400000, color: '#fff' };
+  const serverChildren = [{ id: '1', serverId: 1, first: 'Mira', last: '', birth: NOW - 200 * 86400000, color: '#fff' }];
+  const emptyLoad = (timers: Timer[] = []) => ({
+    treatments: [],
+    children: serverChildren,
+    entries: [],
+    measurements: [],
+    timers,
+    selectedChildId: '1',
+    lastFeed: {},
+    incompleteSlices: {},
+  });
+
+  it('keeps a timer started mid-refresh while its create POST is still pending, with no double-POST or orphan delete', async () => {
+    let resolveLoad!: (data: unknown) => void;
+    let resolvePost!: (id: number) => void;
+    useAppStore.setState({ children: [mira], selectedChildId: 'localMira', timers: [] });
+    vi.mocked(loadFromServer).mockImplementationOnce(() => new Promise((res) => (resolveLoad = res)) as never);
+    vi.mocked(pushTimerToServer).mockImplementationOnce(
+      (_c, timer, childServerId) =>
+        new Promise((res) => {
+          h.timerPushed.push({ timer, childServerId });
+          resolvePost = res;
+        }),
+    );
+
+    const refreshing = s().refresh();
+    await flush();
+
+    // User clicks "Start timer" while refresh GET is still in flight.
+    s().startQuickTimer();
+    expect(s().timers).toHaveLength(1);
+    const localId = s().timers[0].id;
+
+    // Stale refresh GET resolves with [] BEFORE create POST completes.
+    resolveLoad(emptyLoad([]));
+    await refreshing;
+    await flush();
+
+    // Timer survived the refresh, and refresh()'s post-pull flushUnsynced did NOT fire a second POST.
+    expect(s().timers).toHaveLength(1);
+    expect(s().timers[0].id).toBe(localId);
+    expect(h.timerPushed).toHaveLength(1);
+
+    // Now create POST finishes: stamps serverId on the surviving timer with no orphan DELETE.
+    resolvePost(42);
+    await flush();
+    expect(s().timers).toHaveLength(1);
+    expect(s().timers[0]).toMatchObject({ id: localId, serverId: 42 });
+    expect(h.timerDeleted).toEqual([]);
+  });
+
+  it('keeps a timer started mid-refresh even when its create POST resolves BEFORE the stale GET returns', async () => {
+    let resolveLoad!: (data: unknown) => void;
+    useAppStore.setState({ children: [mira], selectedChildId: 'localMira', timers: [] });
+    vi.mocked(loadFromServer).mockImplementationOnce(() => new Promise((res) => (resolveLoad = res)) as never);
+
+    const refreshing = s().refresh();
+    await flush();
+
+    // Start timer and let its create POST finish (stamping serverId: 555) while GET is still pending.
+    s().startQuickTimer();
+    await flush();
+    expect(s().timers).toHaveLength(1);
+    expect(s().timers[0].serverId).toBe(555);
+
+    // Pre-POST stale GET now returns []: must NOT drop the newly created synced timer.
+    resolveLoad(emptyLoad([]));
+    await refreshing;
+    await flush();
+
+    expect(s().timers).toHaveLength(1);
+    expect(s().timers[0].serverId).toBe(555);
+  });
+
+  it('keeps a timer started mid-refresh when the refresh fails (offline catch path)', async () => {
+    let rejectLoad!: (e: Error) => void;
+    useAppStore.setState({ children: [mira], selectedChildId: 'localMira', timers: [] });
+    vi.mocked(loadFromServer).mockImplementationOnce(() => new Promise((_res, rej) => (rejectLoad = rej)) as never);
+
+    const refreshing = s().refresh();
+    await flush();
+
+    s().startQuickTimer();
+    const localId = s().timers[0].id;
+
+    rejectLoad(new Error('network timeout'));
+    await refreshing;
+
+    expect(s().offline).toBe(true);
+    expect(s().timers.map((t) => t.id)).toEqual([localId]);
+  });
+
+  it('still drops a previously synced timer deleted on another device', async () => {
+    const synced: Timer = {
+      id: 't-old',
+      serverId: 77,
+      childId: 'localMira',
+      activity: 'sleep',
+      saveAs: 'sleep',
+      name: 'Sleep',
+      start: NOW - 10 * M,
+    };
+    useAppStore.setState({ children: [mira], selectedChildId: 'localMira', timers: [synced] });
+    vi.mocked(loadFromServer).mockResolvedValueOnce(emptyLoad([]));
+
+    await s().refresh();
+
+    expect(s().timers).toEqual([]);
+  });
+
+  it('does not resurrect a synced timer discarded mid-refresh when stale GET still includes it', async () => {
+    const synced: Timer = {
+      id: 't-77',
+      serverId: 77,
+      childId: 'localMira',
+      activity: 'sleep',
+      saveAs: 'sleep',
+      name: 'Sleep',
+      start: NOW - 10 * M,
+    };
+    let resolveLoad!: (data: unknown) => void;
+    useAppStore.setState({ children: [mira], selectedChildId: 'localMira', timers: [synced] });
+    vi.mocked(loadFromServer).mockImplementationOnce(() => new Promise((res) => (resolveLoad = res)) as never);
+
+    const refreshing = s().refresh();
+    await flush();
+
+    s().discardTimer('t-77');
+    expect(s().timers).toEqual([]);
+
+    resolveLoad(emptyLoad([{ ...synced, id: 'tsrv77', childId: '1' }]));
+    await refreshing;
+
+    expect(s().timers).toEqual([]);
+  });
+
+  it('does not revert an edit to a synced timer made mid-refresh when stale GET returns the old copy', async () => {
+    const synced: Timer = {
+      id: 't-77',
+      serverId: 77,
+      childId: 'localMira',
+      activity: 'feeding',
+      saveAs: 'feeding',
+      name: 'Feeding',
+      start: NOW - 10 * M,
+    };
+    let resolveLoad!: (data: unknown) => void;
+    useAppStore.setState({ children: [mira], selectedChildId: 'localMira', timers: [synced] });
+    vi.mocked(loadFromServer).mockImplementationOnce(() => new Promise((res) => (resolveLoad = res)) as never);
+
+    const refreshing = s().refresh();
+    await flush();
+
+    s().setTimerSaveAs('t-77', 'sleep');
+    expect(s().timers[0].saveAs).toBe('sleep');
+
+    resolveLoad(emptyLoad([{ ...synced, id: 'tsrv77', childId: '1' }]));
+    await refreshing;
+
+    expect(s().timers).toHaveLength(1);
+    expect(s().timers[0].saveAs).toBe('sleep');
+  });
+
+  it('deduplicates when a racing GET sees a newly POSTed timer before the create POST response resolves', async () => {
+    let resolveLoad!: (data: unknown) => void;
+    let resolvePost!: (id: number) => void;
+    useAppStore.setState({ children: [mira], selectedChildId: 'localMira', timers: [] });
+    vi.mocked(loadFromServer).mockImplementationOnce(() => new Promise((res) => (resolveLoad = res)) as never);
+    vi.mocked(pushTimerToServer).mockImplementationOnce(
+      (_c, timer, childServerId) =>
+        new Promise((res) => {
+          h.timerPushed.push({ timer, childServerId });
+          resolvePost = res;
+        }),
+    );
+
+    const refreshing = s().refresh();
+    await flush();
+
+    s().startQuickTimer();
+    const localId = s().timers[0].id;
+    const start = s().timers[0].start;
+
+    // GET saw the timer on the server before POST's HTTP response arrived at the client.
+    resolveLoad(
+      emptyLoad([
+        { id: 'tsrv88', serverId: 88, childId: '1', activity: 'feeding', saveAs: 'feeding', name: 'Feeding', start },
+      ]),
+    );
+    await refreshing;
+    await flush();
+
+    resolvePost(88);
+    await flush();
+
+    expect(s().timers).toHaveLength(1);
+    expect(s().timers[0]).toMatchObject({ id: localId, serverId: 88 });
+  });
+
+  it('cleans up both the server orphan and any racing GET copy if a timer is discarded before its create POST resolves', async () => {
+    let resolveLoad!: (data: unknown) => void;
+    let resolvePost!: (id: number) => void;
+    useAppStore.setState({ children: [mira], selectedChildId: 'localMira', timers: [] });
+    vi.mocked(loadFromServer).mockImplementationOnce(() => new Promise((res) => (resolveLoad = res)) as never);
+    vi.mocked(pushTimerToServer).mockImplementationOnce(
+      (_c, timer, childServerId) =>
+        new Promise((res) => {
+          h.timerPushed.push({ timer, childServerId });
+          resolvePost = res;
+        }),
+    );
+
+    const refreshing = s().refresh();
+    await flush();
+
+    s().startQuickTimer();
+    const localId = s().timers[0].id;
+    const start = s().timers[0].start;
+
+    resolveLoad(
+      emptyLoad([
+        { id: 'tsrv89', serverId: 89, childId: '1', activity: 'feeding', saveAs: 'feeding', name: 'Feeding', start },
+      ]),
+    );
+    await refreshing;
+
+    s().discardTimer(localId);
+    resolvePost(89);
+    await flush();
+
+    expect(s().timers).toEqual([]);
+    expect(h.timerDeleted).toContain(89);
+  });
+
+  it('replays an edit made while a new timer create POST is still in flight', async () => {
+    let resolvePost!: (id: number) => void;
+    useAppStore.setState({ children: [mira], selectedChildId: 'localMira', timers: [] });
+    vi.mocked(pushTimerToServer).mockImplementationOnce(
+      (_c, timer, childServerId) =>
+        new Promise((res) => {
+          h.timerPushed.push({ timer, childServerId });
+          resolvePost = res;
+        }),
+    );
+
+    s().startQuickTimer();
+    const localId = s().timers[0].id;
+    // User switches saveAs before the create POST returns (serverId is still undefined).
+    s().setTimerSaveAs(localId, 'sleep');
+    expect(h.timerUpdated).toHaveLength(0);
+
+    resolvePost(91);
+    await flush();
+
+    expect(s().timers[0]).toMatchObject({ id: localId, serverId: 91, saveAs: 'sleep' });
+    expect(h.timerUpdated).toHaveLength(1);
+    expect(h.timerUpdated[0]).toMatchObject({ serverId: 91, saveAs: 'sleep' });
+  });
+
+  it('does not resurrect a timer queued for offline deletion when reconnect refresh pulls before flushPendingOps', async () => {
+    const serverCopy: Timer = {
+      id: 'tsrv66',
+      serverId: 66,
+      childId: '1',
+      activity: 'sleep',
+      saveAs: 'sleep',
+      name: 'Sleep',
+      start: NOW - 10 * M,
+    };
+    useAppStore.setState({ children: [mira], selectedChildId: 'localMira', timers: [] });
+    h.pendingOps = [{ op: 'delete', entity: 'timer', serverId: 66 }];
+    vi.mocked(loadFromServer).mockResolvedValueOnce(emptyLoad([serverCopy]));
+
+    await s().refresh({ push: false });
+
+    expect(s().timers).toEqual([]);
+  });
+
+  it('assigns distinct ids when startQuickTimer is tapped twice in the same millisecond', async () => {
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(NOW);
+    try {
+      useAppStore.setState({ children: [mira], selectedChildId: 'localMira', timers: [] });
+
+      s().startQuickTimer();
+      s().startQuickTimer();
+
+      expect(s().timers).toHaveLength(2);
+      expect(s().timers[0].id).not.toBe(s().timers[1].id);
+      await flush();
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('keeps a timer started during adopt() post-upload reload', async () => {
+    const localChild: Child = { id: 'localT', first: 'Tia', last: '', birth: NOW, color: '#fff' };
+    let resolveLoad!: (data: unknown) => void;
+    useAppStore.setState({
+      connection: { mode: 'local' },
+      children: [localChild],
+      selectedChildId: 'localT',
+      timers: [],
+    });
+    vi.mocked(serverHasData).mockResolvedValueOnce(false);
+    vi.mocked(uploadUnsynced).mockImplementationOnce(async (state) => ({
+      children: state.children.map((c) => (c.serverId == null ? { ...c, serverId: 501 } : c)),
+      entries: state.entries,
+      measurements: state.measurements,
+    }));
+    vi.mocked(loadFromServer).mockImplementationOnce(() => new Promise((res) => (resolveLoad = res)) as never);
+
+    const adopting = s().adopt('https://new.lan', 'tok');
+    await flush();
+
+    // User dismissed the adopt sheet and started a timer while adopt's reload was in flight.
+    s().startQuickTimer();
+    const localId = s().timers[0].id;
+
+    resolveLoad({
+      treatments: [],
+      children: [{ id: '501', serverId: 501, first: 'Tia', last: '', birth: NOW }],
+      entries: [],
+      measurements: [],
+      selectedChildId: '501',
+      lastFeed: {},
+      timers: [],
+    });
+    const res = await adopting;
+
+    expect(res).toEqual({ status: 'done' });
+    expect(s().timers.map((t) => t.id)).toEqual([localId]);
+  });
+
+  it('does not resurrect a timer whose pre-refresh in-flight DELETE settles before loadFromServer resolves', async () => {
+    const synced: Timer = {
+      id: 't-77',
+      serverId: 77,
+      childId: 'localMira',
+      activity: 'sleep',
+      saveAs: 'sleep',
+      name: 'Sleep',
+      start: NOW - 10 * M,
+    };
+    let resolveDelete!: () => void;
+    let resolveLoad!: (data: unknown) => void;
+    useAppStore.setState({ children: [mira], selectedChildId: 'localMira', timers: [synced] });
+    vi.mocked(deleteTimerFromServer).mockImplementationOnce(
+      (_c, serverId) =>
+        new Promise<void>((res) => {
+          h.timerDeleted.push(serverId);
+          resolveDelete = res;
+        }),
+    );
+    vi.mocked(loadFromServer).mockImplementationOnce(() => new Promise((res) => (resolveLoad = res)) as never);
+
+    // DELETE starts BEFORE refresh() is called.
+    s().discardTimer('t-77');
+    expect(s().timers).toEqual([]);
+
+    const refreshing = s().refresh({ push: false });
+    await flush();
+
+    // DELETE finishes and decrements in-flight tracking BEFORE the stale GET returns.
+    resolveDelete();
+    await flush();
+
+    resolveLoad(emptyLoad([{ ...synced, id: 'tsrv77', childId: '1' }]));
+    await refreshing;
+
+    expect(s().timers).toEqual([]);
+  });
+
+  it('does not revert an edit whose pre-refresh in-flight PATCH settles before loadFromServer resolves', async () => {
+    const synced: Timer = {
+      id: 't-77',
+      serverId: 77,
+      childId: 'localMira',
+      activity: 'feeding',
+      saveAs: 'feeding',
+      name: 'Feeding',
+      start: NOW - 10 * M,
+    };
+    let resolvePatch!: () => void;
+    let resolveLoad!: (data: unknown) => void;
+    useAppStore.setState({ children: [mira], selectedChildId: 'localMira', timers: [synced] });
+    vi.mocked(updateTimerOnServer).mockImplementationOnce(
+      (_c, timer) =>
+        new Promise<void>((res) => {
+          h.timerUpdated.push(timer);
+          resolvePatch = res;
+        }),
+    );
+    vi.mocked(loadFromServer).mockImplementationOnce(() => new Promise((res) => (resolveLoad = res)) as never);
+
+    // PATCH starts BEFORE refresh() is called.
+    s().setTimerSaveAs('t-77', 'sleep');
+    expect(s().timers[0].saveAs).toBe('sleep');
+
+    const refreshing = s().refresh({ push: false });
+    await flush();
+
+    // PATCH settles BEFORE the stale GET returns the old pre-edit copy.
+    resolvePatch();
+    await flush();
+
+    resolveLoad(emptyLoad([{ ...synced, id: 'tsrv77', childId: '1' }]));
+    await refreshing;
+
+    expect(s().timers).toHaveLength(1);
+    expect(s().timers[0].saveAs).toBe('sleep');
+  });
+
+  it('does not resurrect a timer when flushPendingOps starts before refresh and finishes deleting before loadFromServer resolves', async () => {
+    const serverCopy: Timer = {
+      id: 'tsrv66',
+      serverId: 66,
+      childId: '1',
+      activity: 'sleep',
+      saveAs: 'sleep',
+      name: 'Sleep',
+      start: NOW - 10 * M,
+    };
+    let resolveDelete!: () => void;
+    let resolveLoad!: (data: unknown) => void;
+    useAppStore.setState({ children: [mira], selectedChildId: 'localMira', timers: [] });
+    h.pendingOps = [{ op: 'delete', entity: 'timer', serverId: 66 }];
+    vi.mocked(deleteTimerFromServer).mockImplementationOnce(
+      (_c, serverId) =>
+        new Promise<void>((res) => {
+          h.timerDeleted.push(serverId);
+          resolveDelete = res;
+        }),
+    );
+    vi.mocked(loadFromServer).mockImplementationOnce(() => new Promise((res) => (resolveLoad = res)) as never);
+
+    // Foreground reconnect path: flushPendingOps kicks off milliseconds before refresh().
+    const flushing = s().flushPendingOps();
+    await flush();
+    const refreshing = s().refresh({ push: false });
+    await flush();
+
+    // Replay finishes AND removes the pending op from disk before the stale GET returns.
+    resolveDelete();
+    await flushing;
+    expect(h.pendingOps).toEqual([]);
+
+    resolveLoad(emptyLoad([serverCopy]));
+    await refreshing;
+
+    expect(s().timers).toEqual([]);
+  });
+
+  it('does not revert a timer edit when flushPendingOps starts before refresh and finishes updating before loadFromServer resolves', async () => {
+    const edited: Timer = {
+      id: 't-66',
+      serverId: 66,
+      childId: 'localMira',
+      activity: 'feeding',
+      saveAs: 'sleep',
+      name: 'Sleep',
+      start: NOW - 10 * M,
+    };
+    const staleServerCopy: Timer = {
+      id: 'tsrv66',
+      serverId: 66,
+      childId: '1',
+      activity: 'feeding',
+      saveAs: 'feeding',
+      name: 'Feeding',
+      start: NOW - 10 * M,
+    };
+    let resolvePatch!: () => void;
+    let resolveLoad!: (data: unknown) => void;
+    useAppStore.setState({ children: [mira], selectedChildId: 'localMira', timers: [edited] });
+    h.pendingOps = [{ op: 'update', entity: 'timer', payload: edited }];
+    vi.mocked(updateTimerOnServer).mockImplementationOnce(
+      (_c, timer) =>
+        new Promise<void>((res) => {
+          h.timerUpdated.push(timer);
+          resolvePatch = res;
+        }),
+    );
+    vi.mocked(loadFromServer).mockImplementationOnce(() => new Promise((res) => (resolveLoad = res)) as never);
+
+    const flushing = s().flushPendingOps();
+    await flush();
+    const refreshing = s().refresh({ push: false });
+    await flush();
+
+    resolvePatch();
+    await flushing;
+    expect(h.pendingOps).toEqual([]);
+
+    resolveLoad(emptyLoad([staleServerCopy]));
+    await refreshing;
+
+    expect(s().timers).toHaveLength(1);
+    expect(s().timers[0].saveAs).toBe('sleep');
+  });
+
+  it('queues orphan delete in pendingOps when a timer is discarded mid-POST and the orphan DELETE fails', async () => {
+    let resolvePost!: (id: number) => void;
+    useAppStore.setState({ children: [mira], selectedChildId: 'localMira', timers: [] });
+    vi.mocked(pushTimerToServer).mockImplementationOnce(
+      (_c, timer, childServerId) =>
+        new Promise((res) => {
+          h.timerPushed.push({ timer, childServerId });
+          resolvePost = res;
+        }),
+    );
+    vi.mocked(deleteTimerFromServer).mockRejectedValueOnce(new Error('network blip'));
+
+    s().startQuickTimer();
+    const localId = s().timers[0].id;
+    const start = s().timers[0].start;
+    s().discardTimer(localId);
+
+    resolvePost(95);
+    await flush();
+
+    expect(h.pendingOps).toEqual([{ op: 'delete', entity: 'timer', serverId: 95 }]);
+
+    vi.mocked(loadFromServer).mockResolvedValueOnce(
+      emptyLoad([
+        { id: 'tsrv95', serverId: 95, childId: '1', activity: 'feeding', saveAs: 'feeding', name: 'Feeding', start },
+      ]),
+    );
+    await s().refresh({ push: false });
+
+    expect(s().timers).toEqual([]);
+  });
+
+  it('queues orphan delete in pendingOps without firing DELETE when a timer is discarded mid-POST and app goes offline', async () => {
+    let resolvePost!: (id: number) => void;
+    useAppStore.setState({ children: [mira], selectedChildId: 'localMira', timers: [] });
+    vi.mocked(pushTimerToServer).mockImplementationOnce(
+      (_c, timer, childServerId) =>
+        new Promise((res) => {
+          h.timerPushed.push({ timer, childServerId });
+          resolvePost = res;
+        }),
+    );
+
+    s().startQuickTimer();
+    const localId = s().timers[0].id;
+    const start = s().timers[0].start;
+    s().discardTimer(localId);
+    s().setOffline(true);
+
+    resolvePost(96);
+    await flush();
+
+    expect(h.timerDeleted).toEqual([]);
+    expect(h.pendingOps).toEqual([{ op: 'delete', entity: 'timer', serverId: 96 }]);
+
+    useAppStore.setState({ offline: false, simulateOffline: false });
+    vi.mocked(loadFromServer).mockResolvedValueOnce(
+      emptyLoad([
+        { id: 'tsrv96', serverId: 96, childId: '1', activity: 'feeding', saveAs: 'feeding', name: 'Feeding', start },
+      ]),
+    );
+    await s().refresh({ push: false });
+
+    expect(s().timers).toEqual([]);
+  });
+
+  it('same-origin connect() after 401 respects queued timer delete and edit in pendingOps before flushPendingOps finishes', async () => {
+    const edited77: Timer = {
+      id: 't-77',
+      serverId: 77,
+      childId: 'localMira',
+      activity: 'feeding',
+      saveAs: 'sleep',
+      name: 'Sleep',
+      start: NOW - 10 * M,
+    };
+    const serverCopy66: Timer = {
+      id: 'tsrv66',
+      serverId: 66,
+      childId: '1',
+      activity: 'sleep',
+      saveAs: 'sleep',
+      name: 'Sleep',
+      start: NOW - 15 * M,
+    };
+    const staleServerCopy77: Timer = {
+      id: 'tsrv77',
+      serverId: 77,
+      childId: '1',
+      activity: 'feeding',
+      saveAs: 'feeding',
+      name: 'Feeding',
+      start: NOW - 10 * M,
+    };
+    let resolveDelete!: () => void;
+    let resolvePatch!: () => void;
+    h.entityOrigin = 'http://x';
+    h.pendingOps = [
+      { op: 'delete', entity: 'timer', serverId: 66 },
+      { op: 'update', entity: 'timer', payload: edited77 },
+    ];
+    useAppStore.setState({
+      connection: null,
+      connected: false,
+      children: [mira],
+      selectedChildId: 'localMira',
+      timers: [edited77],
+    });
+    vi.mocked(loadFromServer).mockResolvedValueOnce(emptyLoad([serverCopy66, staleServerCopy77]));
+    vi.mocked(deleteTimerFromServer).mockImplementationOnce(
+      (_c, serverId) =>
+        new Promise<void>((res) => {
+          h.timerDeleted.push(serverId);
+          resolveDelete = res;
+        }),
+    );
+    vi.mocked(updateTimerOnServer).mockImplementationOnce(
+      (_c, timer) =>
+        new Promise<void>((res) => {
+          h.timerUpdated.push(timer);
+          resolvePatch = res;
+        }),
+    );
+
+    await s().connect('http://x', 't2');
+
+    // Before flushPendingOps settles, neither timer 66 is resurrected nor timer 77 reverted.
+    expect(s().timers.map((t) => t.serverId)).toEqual([77]);
+    expect(s().timers[0].saveAs).toBe('sleep');
+
+    await flush();
+    resolveDelete();
+    await flush();
+    resolvePatch();
+    await flush();
+
+    expect(h.timerDeleted).toEqual([66]);
+    expect(h.timerUpdated).toHaveLength(1);
+    expect(h.pendingOps).toEqual([]);
+  });
+
+  it('disconnect while timer DELETE, PATCH, and create POST are in flight does not leak into post-disconnect pendingOps', async () => {
+    const t77: Timer = {
+      id: 't-77',
+      serverId: 77,
+      childId: 'localMira',
+      activity: 'sleep',
+      saveAs: 'sleep',
+      name: 'Sleep',
+      start: NOW - 10 * M,
+    };
+    const t78: Timer = {
+      id: 't-78',
+      serverId: 78,
+      childId: 'localMira',
+      activity: 'feeding',
+      saveAs: 'feeding',
+      name: 'Feeding',
+      start: NOW - 8 * M,
+    };
+    let rejectDelete!: (e: Error) => void;
+    let rejectPatch!: (e: Error) => void;
+    let resolvePost!: (id: number) => void;
+    useAppStore.setState({ children: [mira], selectedChildId: 'localMira', timers: [t77, t78] });
+    vi.mocked(deleteTimerFromServer).mockImplementationOnce(
+      () => new Promise<void>((_res, rej) => (rejectDelete = rej)),
+    );
+    vi.mocked(updateTimerOnServer).mockImplementationOnce(
+      () => new Promise<void>((_res, rej) => (rejectPatch = rej)),
+    );
+    vi.mocked(pushTimerToServer).mockImplementationOnce(
+      () => new Promise<number>((res) => (resolvePost = res)),
+    );
+
+    s().discardTimer('t-77');
+    s().setTimerSaveAs('t-78', 'sleep');
+    s().startQuickTimer();
+    const quickId = s().timers.find((t) => t.serverId == null)!.id;
+    s().discardTimer(quickId);
+
+    s().disconnect();
+
+    rejectDelete(new Error('net'));
+    rejectPatch(new Error('net'));
+    resolvePost(99);
+    await flush();
+
+    expect(h.pendingOps).toEqual([]);
+    expect(h.timerDeleted).toEqual([]);
+    expect(s().timers).toEqual([]);
+  });
+
+  it('cross-origin connect() while timer DELETE/PATCH is in flight does not leak into the new session pendingOps', async () => {
+    const t77: Timer = {
+      id: 't-77',
+      serverId: 77,
+      childId: 'localMira',
+      activity: 'sleep',
+      saveAs: 'sleep',
+      name: 'Sleep',
+      start: NOW - 10 * M,
+    };
+    const t78: Timer = {
+      id: 't-78',
+      serverId: 78,
+      childId: 'localMira',
+      activity: 'feeding',
+      saveAs: 'feeding',
+      name: 'Feeding',
+      start: NOW - 8 * M,
+    };
+    let rejectDelete!: (e: Error) => void;
+    let rejectPatch!: (e: Error) => void;
+    h.entityOrigin = 'http://x';
+    useAppStore.setState({ children: [mira], selectedChildId: 'localMira', timers: [t77, t78] });
+    vi.mocked(deleteTimerFromServer).mockImplementationOnce(
+      () => new Promise<void>((_res, rej) => (rejectDelete = rej)),
+    );
+    vi.mocked(updateTimerOnServer).mockImplementationOnce(
+      () => new Promise<void>((_res, rej) => (rejectPatch = rej)),
+    );
+    vi.mocked(loadFromServer).mockResolvedValueOnce(emptyLoad([]));
+
+    s().discardTimer('t-77');
+    s().setTimerSaveAs('t-78', 'sleep');
+
+    await s().connect('https://other.lan', 'tok2');
+
+    rejectDelete(new Error('net'));
+    rejectPatch(new Error('net'));
+    await flush();
+
+    expect(h.pendingOps).toEqual([]);
+    expect(s().timers).toEqual([]);
   });
 });
 
