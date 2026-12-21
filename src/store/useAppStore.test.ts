@@ -724,6 +724,29 @@ describe('adjustAmount (stepper presses step in the user units)', () => {
     for (let i = 0; i < 10; i++) s().adjustAmount(-1);
     expect(s().te.amount).toBe(0);
   });
+
+  it('solid feeding: steps by 10 g (metric) and 0.5 oz (imperial)', () => {
+    useAppStore.setState({ unitSystem: 'metric' });
+    s().openSheet('feeding');
+    s().setTE({ feedType: 'solid', method: 'parent' });
+    s().adjustAmount(1);
+    expect(s().te.amount).toBe(10);
+    s().setTE({ amount: 45 });
+    s().adjustAmount(1);
+    expect(s().te.amount).toBe(50);
+    s().adjustAmount(-1);
+    expect(s().te.amount).toBe(40);
+
+    useAppStore.setState({ unitSystem: 'imperial' });
+    s().openSheet('feeding');
+    s().setTE({ feedType: 'solid', method: 'self' });
+    s().adjustAmount(1);
+    expect(s().te.amount).toBe(0.5);
+    s().adjustAmount(1);
+    expect(s().te.amount).toBe(1);
+    s().adjustAmount(-1);
+    expect(s().te.amount).toBe(0.5);
+  });
 });
 
 describe('adjustTemperature (stepper presses move by a tenth of a degree)', () => {
@@ -3424,6 +3447,36 @@ describe('re-aiming a feeding sheet re-seeds what that child was last fed', () =
     s().setTE({ amount: 3 });
     s().setSheetChildren(['c2']);
     expect(s().te.amount).toBeUndefined();
+  });
+
+  it('drops a stale amount when the re-seed crosses the liquid/solid line', () => {
+    // Switching from a liquid feeder to a solid feeder (or back) changes units
+    // (ml <-> g, fl oz <-> oz), so the draft amount must not carry across.
+    useAppStore.setState({
+      lastFeed: { c1: { feedType: 'formula', method: 'bottle' }, c2: { feedType: 'solid', method: 'self' } },
+    });
+    s().openSheet('feeding');
+    s().setTE({ amount: 120 });
+    s().setSheetChildren(['c2']);
+    expect(s().te.feedType).toBe('solid');
+    expect(s().te.amount).toBeUndefined();
+
+    // And the reverse direction: solid -> liquid.
+    s().setTE({ amount: 60 });
+    s().setSheetChildren(['c1']);
+    expect(s().te.feedType).toBe('formula');
+    expect(s().te.amount).toBeUndefined();
+  });
+
+  it('keeps the amount when re-aiming between two solid-fed siblings', () => {
+    useAppStore.setState({
+      lastFeed: { c1: { feedType: 'solid', method: 'parent' }, c2: { feedType: 'solid', method: 'self' } },
+    });
+    s().openSheet('feeding');
+    s().setTE({ amount: 50 });
+    s().setSheetChildren(['c2']);
+    expect(s().te.method).toBe('self');
+    expect(s().te.amount).toBe(50);
   });
 });
 
@@ -6144,10 +6197,10 @@ describe('feeding extras', () => {
   });
 });
 
-// `amount` means millilitres on one side of `feedAmountIsVolume` and an intake
-// level on the other, so a draft that crosses the line mid-sheet must not carry
-// its old number over: 3 ("A lot") is not 3 ml, and 90 ml is not a level.
-describe('feeding draft: amount clears when the volume/level boundary is crossed', () => {
+// `amount` means an intake level, a liquid volume, or a solid mass depending on
+// `feedAmountKind`, so a draft that crosses any of those boundaries mid-sheet must
+// not carry its old number over: 3 ("A lot") is not 3 ml, and 90 ml is not 90 g.
+describe('feeding draft: amount clears when the feedAmountKind boundary is crossed', () => {
   it('drops an intake level when the feed becomes a volume', () => {
     s().openSheet('feeding');
     s().setTE({ feedType: 'breast', method: 'left', amount: 2 });
@@ -6166,6 +6219,28 @@ describe('feeding draft: amount clears when the volume/level boundary is crossed
     expect((s().entries[0] as Extract<Entry, { type: 'feeding' }>).amount).toBeNull();
   });
 
+  it('drops a liquid volume when switching to solid food, and vice versa', () => {
+    s().openSheet('feeding');
+    s().setTE({ feedType: 'formula', method: 'bottle', amount: 90 });
+    s().setTE({ feedType: 'solid' });
+    expect(s().te.amount).toBeUndefined();
+
+    s().setTE({ method: 'parent', amount: 60 });
+    s().setTE({ feedType: 'formula' });
+    expect(s().te.amount).toBeUndefined();
+  });
+
+  it('drops an intake level when switching to solid food, and vice versa', () => {
+    s().openSheet('feeding');
+    s().setTE({ feedType: 'breast', method: 'left', amount: 2 });
+    s().setTE({ feedType: 'solid' });
+    expect(s().te.amount).toBeUndefined();
+
+    s().setTE({ method: 'parent', amount: 60 });
+    s().setTE({ feedType: 'breast', method: 'left' });
+    expect(s().te.amount).toBeUndefined();
+  });
+
   it('keeps the amount when the change stays on the same side of the line', () => {
     s().openSheet('feeding');
     s().setTE({ feedType: 'breast', method: 'left', amount: 2 });
@@ -6175,6 +6250,10 @@ describe('feeding draft: amount clears when the volume/level boundary is crossed
     s().setTE({ feedType: 'formula', method: 'bottle', amount: 90 });
     s().setTE({ feedType: 'fortified' }); // still a bottle volume
     expect(s().te.amount).toBe(90);
+
+    s().setTE({ feedType: 'solid', method: 'parent', amount: 60 });
+    s().setTE({ method: 'self' }); // still solid food
+    expect(s().te.amount).toBe(60);
   });
 
   it('honours an amount named in the same patch as the crossing', () => {
@@ -6184,6 +6263,9 @@ describe('feeding draft: amount clears when the volume/level boundary is crossed
     s().setTE({ feedType: 'breast', method: 'left', amount: 2 });
     s().setTE({ feedType: 'formula', method: 'bottle', amount: 120 });
     expect(s().te.amount).toBe(120);
+
+    s().setTE({ feedType: 'solid', method: 'parent', amount: 50 });
+    expect(s().te.amount).toBe(50);
   });
 
   it('leaves other activities alone', () => {

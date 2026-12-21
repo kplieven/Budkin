@@ -7,9 +7,17 @@ import type { MeasurementKind } from '@/types/models';
  */
 export type UnitSystem = 'metric' | 'imperial';
 
-/** Temperature and volume are not growth `MeasurementKind`s (they ride on an Entry) but
- *  carry a unit label the same way, so they join the kind union here. */
-export type UnitKind = MeasurementKind | 'temperature' | 'volume';
+/** Measured amounts entered through the Stepper: liquid volume (bottle/formula feeds,
+ *  pumping) or solid food mass (solid feeds). */
+export type AmountKind = 'volume' | 'solid';
+
+/** Everything the Stepper can edit. */
+export type StepperKind = AmountKind | 'temperature';
+
+/** Temperature, liquid volume, and solid food mass are not growth `MeasurementKind`s
+ *  (they ride on an Entry) but carry a unit label the same way, so they join the kind
+ *  union here. `'solid'` is distinct from `'weight'` (baby body weight: kg / lb). */
+export type UnitKind = MeasurementKind | 'temperature' | AmountKind;
 
 // Pure ratios, metric per imperial.
 const LB_PER_KG = 2.2046226;
@@ -21,11 +29,13 @@ export function unitLabel(kind: UnitKind, system: UnitSystem): string {
     if (kind === 'weight') return 'kg';
     if (kind === 'temperature') return '°C';
     if (kind === 'volume') return 'ml';
+    if (kind === 'solid') return 'g';
     return 'cm'; // height, head
   }
   if (kind === 'weight') return 'lb';
   if (kind === 'temperature') return '°F';
   if (kind === 'volume') return 'fl oz';
+  if (kind === 'solid') return 'oz';
   return 'in'; // height, head
 }
 
@@ -69,7 +79,25 @@ export function resolveInput(text: string, original?: number): number | null {
 }
 
 /** One press of the amount stepper, in the user's units. */
-export const VOLUME_STEP: Record<UnitSystem, number> = { metric: 10, imperial: 0.5 };
+export const AMOUNT_STEP: Record<AmountKind, Record<UnitSystem, number>> = {
+  volume: { metric: 10, imperial: 0.5 },
+  solid: { metric: 10, imperial: 0.5 },
+};
+
+// One press of the temperature stepper, in the user's units: a tenth of a degree,
+// which is as fine as a reading on either scale is worth recording.
+export const TEMPERATURE_STEP = 0.1;
+
+/**
+ * Stepper readout: holds one decimal whenever the active step is fractional (imperial
+ * 0.5 fl oz / 0.5 oz, or a temperature's tenth) so 3.0 / 3.5 / 4.0 and 37.3 / 37.4 stay
+ * an even column; anything finer, such as a typed 3.25 or 37.45, shows in full.
+ */
+export function fmtStepperValue(value: number, kind: StepperKind, system: UnitSystem): string {
+  const step = kind === 'temperature' ? TEMPERATURE_STEP : AMOUNT_STEP[kind][system];
+  const onTenth = Math.abs(Math.round(value * 10) / 10 - value) < 1e-9;
+  return !Number.isInteger(step) && onTenth ? value.toFixed(1) : fmtValue(value);
+}
 
 /** What a new pumping sheet starts on, in the user's units. */
 export const DEFAULT_PUMP_AMOUNT: Record<UnitSystem, number> = { metric: 90, imperial: 3 };
@@ -82,14 +110,10 @@ export const DEFAULT_TEMPERATURE: Record<UnitSystem, number> = { metric: 37.0, i
 // instead of snapping in place.
 const GRID_EPS = 1e-9;
 
-// One press of the temperature stepper, in the user's units: a tenth of a degree,
-// which is as fine as a reading on either scale is worth recording.
-export const TEMPERATURE_STEP = 0.1;
-
 /**
  * Snapping to the grid makes repeated presses land on round numbers even from an
- * off-grid start such as a typed 137 ml, and recomputing from the stored value each
- * press keeps float error from accumulating.
+ * off-grid start such as a typed 137 ml or 45 g, and recomputing from the stored value
+ * each press keeps float error from accumulating.
  */
 function stepOnGrid(value: number, step: number, dir: 1 | -1): number {
   const grid = value / step;
@@ -97,8 +121,8 @@ function stepOnGrid(value: number, step: number, dir: 1 | -1): number {
   return Math.max(0, next * step);
 }
 
-export function stepVolume(amount: number, dir: 1 | -1, system: UnitSystem): number {
-  return stepOnGrid(amount, VOLUME_STEP[system], dir);
+export function stepAmount(amount: number, dir: 1 | -1, kind: AmountKind, system: UnitSystem): number {
+  return stepOnGrid(amount, AMOUNT_STEP[kind][system], dir);
 }
 
 /** One press of the temperature stepper. Rounded back to a tenth because 37.3 - 0.1

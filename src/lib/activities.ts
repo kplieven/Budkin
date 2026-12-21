@@ -3,10 +3,18 @@
 import type { ActivityType, FeedMethod, FeedType } from '@/types/models';
 import type { TimeEntryShape } from '@/types/timeEntry';
 
-/** `amount` is dual-purpose: millilitres for a bottle or formula feed, a subjective
- *  `INTAKE_LEVELS` value at the breast, which must never be converted or labelled. */
-export function feedAmountIsVolume(feedType: FeedType | undefined, method: FeedMethod | undefined): boolean {
-  return feedType !== 'breast' || method === 'bottle';
+export type FeedAmountKind = 'level' | 'volume' | 'solid';
+
+/** `amount` on a feeding has three meanings: a subjective `INTAKE_LEVELS` value at the
+ *  breast (never converted or labelled), a liquid volume (ml / fl oz) for bottle or
+ *  formula feeds, or a solid food mass (g / oz) for solid food. */
+export function feedAmountKind(
+  feedType: FeedType | undefined,
+  method: FeedMethod | undefined,
+): FeedAmountKind {
+  if (feedType === 'solid') return 'solid';
+  if (feedType === 'breast' && method !== 'bottle') return 'level';
+  return 'volume';
 }
 
 /**

@@ -6,7 +6,7 @@
  * datetimes. Docs: https://docs.baby-buddy.net/api/
  */
 
-import { INTAKE_LEVELS, feedAmountIsVolume } from '@/lib/activities';
+import { INTAKE_LEVELS, feedAmountKind } from '@/lib/activities';
 import { normalizeWash } from '@/lib/wash';
 import type {
   ActivityType,
@@ -190,8 +190,9 @@ export const HIDDEN_TAGS = new Set<string>([...BATH_STRUCTURAL_TAGS, 'left', 'ri
 const tagNames = (raw: unknown): string[] =>
   (Array.isArray(raw) ? raw : []).map((t: any) => (typeof t === 'string' ? t : t.name));
 
-// Baby Buddy's `Feeding.amount` is a VOLUME it sums into its feeding statistics, so a
-// subjective intake level must not go there: level 3 would land in those totals as 3 ml.
+// Baby Buddy's `Feeding.amount` is a unitless quantity (liquid volume or solid mass)
+// it sums into its feeding statistics, so a subjective intake level must not go there:
+// level 3 would land in those totals as 3.
 // The level rides as a structural tag instead and `amount` goes out null. Index 0..2 ==
 // level 1..3.
 //
@@ -823,9 +824,10 @@ export class BabybuddyClient {
         end: f.end ? fromISO(f.end) : null,
         feedType,
         method,
-        // Volumes come back as-is. At the breast the field holds an intake
-        // level, recovered from the tag (or from a legacy score, bucketed).
-        amount: feedAmountIsVolume(feedType, method) ? amount : intakeLevelFromServer(tags, amount),
+        // Measured amounts (liquid volumes and solid masses) come back as-is. At the
+        // breast the field holds an intake level, recovered from the tag (or from a
+        // legacy score, bucketed).
+        amount: feedAmountKind(feedType, method) !== 'level' ? amount : intakeLevelFromServer(tags, amount),
         notes: f.notes || undefined,
         // The intake tag is a wire detail, not one of the entry's own tags. Dropping it
         // keeps a changed level from shipping alongside the stale one.
@@ -1100,9 +1102,9 @@ export class BabybuddyClient {
     const tags = entry.tags ?? [];
     switch (entry.type) {
       case 'feeding': {
-        // At the breast `amount` is an intake level, which Baby Buddy would read as
-        // millilitres and sum into the child's feeding totals, so it goes out as a tag.
-        const isVolume = feedAmountIsVolume(entry.feedType, entry.method);
+        // At the breast `amount` is an intake level, which Baby Buddy would read as a
+        // measured amount and sum into the child's feeding totals, so it goes out as a tag.
+        const isMeasured = feedAmountKind(entry.feedType, entry.method) !== 'level';
         const level = entry.amount == null ? null : INTAKE_LEVELS.bucket(entry.amount);
         const own = tags.filter((t) => !isIntakeTag(t));
         return {
@@ -1111,9 +1113,9 @@ export class BabybuddyClient {
           end: toISO(entry.end ?? entry.start),
           type: FEED_TYPE_TO_API[entry.feedType],
           method: FEED_METHOD_TO_API[entry.method],
-          amount: isVolume ? entry.amount : null,
+          amount: isMeasured ? entry.amount : null,
           notes: entry.notes ?? '',
-          tags: !isVolume && level != null ? [...own, INTAKE_TAGS[level - 1]] : own,
+          tags: !isMeasured && level != null ? [...own, INTAKE_TAGS[level - 1]] : own,
         };
       }
       case 'sleep':

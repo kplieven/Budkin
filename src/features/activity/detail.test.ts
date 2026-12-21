@@ -34,7 +34,7 @@ describe('detailFor: temperature', () => {
   });
 });
 
-describe('detailFor: feeding amount is dual-purpose', () => {
+describe('detailFor: feeding amount adapts to volume, solid mass, or intake level', () => {
   it('labels a bottle volume in the user units without converting it', () => {
     h.unitSystem = 'metric';
     expect(detailFor(feed('formula', 'bottle', 90))).toContain('90 ml');
@@ -50,14 +50,26 @@ describe('detailFor: feeding amount is dual-purpose', () => {
     expect(detailFor(feed('breast', 'bottle', 3.5))).toContain('3.5 fl oz');
   });
 
+  it('labels a solid food amount in g (metric) or oz (imperial) without converting it', () => {
+    h.unitSystem = 'metric';
+    expect(detailFor(feed('solid', 'parent', 60))).toBe('Solid food · parent fed · 60 g · 12 min');
+
+    h.unitSystem = 'imperial';
+    expect(detailFor(feed('solid', 'self', 2.5))).toBe('Solid food · self fed · 2.5 oz · 12 min');
+    expect(detailFor(feed('solid', 'parent', 60))).toBe('Solid food · parent fed · 60 oz · 12 min');
+    expect(detailFor(feed('solid', 'parent', null))).toBe('Solid food · parent fed · 12 min');
+  });
+
   it('names a breast feed at the breast by its intake level', () => {
-    // `amount` here is the intake level, not millilitres. Formatting it as a measurement
-    // would render a level 2 as "0.1 fl oz".
+    // `amount` here is the intake level, not millilitres or grams. Formatting it as a
+    // measurement would attach a false unit.
     for (const method of ['left', 'right', 'both'] as FeedMethod[]) {
       h.unitSystem = 'imperial';
       const imperial = detailFor(feed('breast', method, 2));
       expect(imperial).not.toContain('fl oz');
       expect(imperial).not.toContain('ml');
+      expect(imperial).not.toContain('oz');
+      expect(imperial).not.toMatch(/\bg\b/);
       expect(imperial.split(' · ')).toContain('Some');
 
       // and the same level, unchanged, on the metric lens
@@ -153,6 +165,17 @@ describe('detailFor: a running timer', () => {
     h.unitSystem = 'metric';
     expect(detailFor(timer({ saveAs: 'feeding', feedType: 'formula', method: 'bottle', amount: 90 }))).toBe(
       'Formula · bottle · 90 ml',
+    );
+  });
+
+  it('labels a solid feeding timer amount in g (metric) or oz (imperial)', () => {
+    h.unitSystem = 'metric';
+    expect(detailFor(timer({ saveAs: 'feeding', feedType: 'solid', method: 'parent', amount: 60 }))).toBe(
+      'Solid food · parent fed · 60 g',
+    );
+    h.unitSystem = 'imperial';
+    expect(detailFor(timer({ saveAs: 'feeding', feedType: 'solid', method: 'self', amount: 2.5 }))).toBe(
+      'Solid food · self fed · 2.5 oz',
     );
   });
 

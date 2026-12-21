@@ -13,7 +13,7 @@ import { Tappable } from '@/components/press';
 import { Stepper } from '@/components/Stepper';
 import { Txt } from '@/components/Txt';
 import { TimeEntry } from '@/features/log/TimeEntry';
-import { ACTIVITY_LABEL, DIAPER_LEVELS, DURATION_SHORTCUTS, INTAKE_LEVELS, allowsMultipleChildren, feedAmountIsVolume } from '@/lib/activities';
+import { ACTIVITY_LABEL, DIAPER_LEVELS, DURATION_SHORTCUTS, INTAKE_LEVELS, allowsMultipleChildren, feedAmountKind } from '@/lib/activities';
 import { hexA } from '@/lib/color';
 import { fmtClock } from '@/lib/format';
 import { eligibleTargetChildren, sheetTargetIds, targetChildrenLabel } from '@/lib/logTargets';
@@ -466,10 +466,9 @@ export function LogSheet() {
   const confirmMode = type === 'medication' && !!sheet.confirm;
   const medDoseLabel = te.medDosage != null ? [String(te.medDosage), te.medUnit].filter(Boolean).join(' ') : '';
   const shortcut = DURATION_SHORTCUTS[type];
-  // Exact complements by construction: a feeding shows the volume stepper or
-  // the intake scale, never both, and never neither.
-  const showVolume = type === 'feeding' && feedAmountIsVolume(te.feedType, te.method);
-  const showIntake = type === 'feeding' && !feedAmountIsVolume(te.feedType, te.method);
+  // Exact complements by construction: a feeding shows the amount stepper
+  // (liquid volume or solid mass) or the intake scale, never both, and never neither.
+  const amountKind = feedAmountKind(te.feedType, te.method);
   const showStartSide = type === 'feeding' && te.feedType === 'breast' && te.method === 'both';
   // Who this save is for. `sheetChildIds` is empty only for a sheet nothing
   // seeded, where the old rule (the global selection) still applies.
@@ -670,12 +669,12 @@ export function LogSheet() {
                 </View>
               </>
             )}
-            {showVolume && (
+            {amountKind !== 'level' && (
               <>
                 <FieldLabel>Amount (optional)</FieldLabel>
                 <View style={{ marginBottom: 16 }}>
                   <Stepper
-                    kind="volume"
+                    kind={amountKind}
                     value={te.amount ?? 0}
                     system={unitSystem}
                     color={color}
@@ -686,7 +685,7 @@ export function LogSheet() {
                 </View>
               </>
             )}
-            {showIntake && (
+            {amountKind === 'level' && (
               <>
                 <FieldLabel>Intake (optional)</FieldLabel>
                 <View style={{ marginBottom: 16 }}>
