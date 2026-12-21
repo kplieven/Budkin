@@ -231,7 +231,7 @@ describe('buildTrend', () => {
     expect(pts).toHaveLength(0);
   });
 
-  it('wakeWindow averages awake gaps between sleeps in a night window (minutes)', () => {
+  it('wakeWindow excludes overnight night→night wakes and omits a 0-nap day', () => {
     const pts = buildTrend(
       [
         sleep(at(2026, 6, 4, 20), at(2026, 6, 4, 22), false),
@@ -240,13 +240,160 @@ describe('buildTrend', () => {
       ],
       'wakeWindow', now, 30,
     );
-    expect(pts).toHaveLength(1);
-    expect(pts[0].value).toBeCloseTo(75, 1); // gaps of 60m and 90m → avg 75m
+    expect(pts).toEqual([]);
   });
 
-  it('wakeWindow ignores gaps ≥6h and omits windows with no valid gap', () => {
+  it('wakeWindow counts daytime transitions (night→nap, nap→nap, nap→night) while ignoring night wakes', () => {
+    const entries = [
+      sleep(at(2026, 6, 3, 20), at(2026, 6, 4, 1), false),
+      sleep(at(2026, 6, 4, 1, 30), at(2026, 6, 4, 7), false),   // 30m night→night (excluded)
+      sleep(at(2026, 6, 4, 9), at(2026, 6, 4, 10, 30), true),   // 120m night→nap
+      sleep(at(2026, 6, 4, 13, 30), at(2026, 6, 4, 15), true),  // 180m nap→nap (crosses noon)
+      sleep(at(2026, 6, 4, 19), at(2026, 6, 5, 6), false),      // 240m nap→night
+    ];
+    // Calendar day (origin 0): all 3 daytime windows land on Jul 4 → avg (120+180+240)/3 = 180m
+    const cal = buildTrend(entries, 'wakeWindow', now, 30, 0);
+    expect(cal).toEqual([{ t: at(2026, 6, 4, 0), value: 180 }]);
+    // Noon-to-noon (origin 12): morning nap lands in Jul 3 noon (120m), afternoon+bedtime in Jul 4 noon (210m)
+    const noon = buildTrend(entries, 'wakeWindow', now, 30, 12);
+    expect(noon).toEqual([
+      { t: at(2026, 6, 3, 12), value: 120 },
+      { t: at(2026, 6, 4, 12), value: 210 },
+    ]);
+  });
+
+  it('wakeWindow includes both morning and pre-bedtime windows on a 1-nap schedule', () => {
+    const pts = buildTrend(
+      [
+        sleep(at(2026, 6, 3, 20), at(2026, 6, 4, 7), false),
+        sleep(at(2026, 6, 4, 11, 30), at(2026, 6, 4, 13, 30), true), // 270m night→nap
+        sleep(at(2026, 6, 4, 18, 30), at(2026, 6, 5, 6), false),     // 300m nap→night
+      ],
+      'wakeWindow', now, 30, 0,
+    );
+    expect(pts).toEqual([{ t: at(2026, 6, 4, 0), value: 285 }]);
+  });
+
+  it('wakeWindow preserves gaps crossing originHour (12, 0, 19, 7)', () => {
+    // origin 12 (noon): 10:30 → 13:00 (150m)
+    expect(
+      buildTrend(
+        [sleep(at(2026, 6, 4, 9, 30), at(2026, 6, 4, 10, 30), true), sleep(at(2026, 6, 4, 13), at(2026, 6, 4, 14), true)],
+        'wakeWindow', now, 30, 12,
+      ),
+    ).toEqual([{ t: at(2026, 6, 4, 12), value: 150 }]);
+
+    // origin 0 (midnight): 23:15 → 00:45 (90m)
+    expect(
+      buildTrend(
+        [sleep(at(2026, 6, 4, 22, 30), at(2026, 6, 4, 23, 15), true), sleep(at(2026, 6, 5, 0, 45), at(2026, 6, 5, 5), false)],
+        'wakeWindow', now, 30, 0,
+      ),
+    ).toEqual([{ t: at(2026, 6, 5, 0), value: 90 }]);
+
+    // origin 19 (7pm): 16:30 → 19:30 (180m)
+    expect(
+      buildTrend(
+        [sleep(at(2026, 6, 4, 15, 30), at(2026, 6, 4, 16, 30), true), sleep(at(2026, 6, 4, 19, 30), at(2026, 6, 5, 6), false)],
+        'wakeWindow', now, 30, 19,
+      ),
+    ).toEqual([{ t: at(2026, 6, 4, 19), value: 180 }]);
+
+    // origin 7 (7am): 06:30 → 09:00 (150m)
+    expect(
+      buildTrend(
+        [sleep(at(2026, 6, 3, 20), at(2026, 6, 4, 6, 30), false), sleep(at(2026, 6, 4, 9), at(2026, 6, 4, 10), true)],
+        'wakeWindow', now, 30, 7,
+      ),
+    ).toEqual([{ t: at(2026, 6, 4, 7), value: 150 }]);
+  });
+
+  it('wakeWindow looks back 6h before cutoff for the first day without emitting out-of-range windows', () => {
+    // rangeDays = 14 from Jul 5 09:00 → cutoff = Jun 21 09:00
+    const morningNow = at(2026, 6, 5, 9);
+    const pts = buildTrend(
+      [
+        sleep(at(2026, 5, 20, 20), at(2026, 5, 21, 4), false),    // ends 5h before cutoff
+        sleep(at(2026, 5, 21, 6), at(2026, 5, 21, 7), true),      // gap 04:00→06:00 ends before cutoff (excluded)
+        sleep(at(2026, 5, 21, 9, 30), at(2026, 5, 21, 10, 30), true), // gap 07:00→09:30 ends after cutoff (150m, included)
+      ],
+      'wakeWindow', morningNow, 14, 0,
+    );
+    expect(pts).toEqual([{ t: at(2026, 5, 21, 0), value: 150 }]);
+
+    // A pair that finishes before cutoff in an earlier window must not fabricate a pre-range point
+    const earlyNow = at(2026, 6, 5, 3); // cutoff = Jun 21 03:00
+    expect(
+      buildTrend(
+        [
+          sleep(at(2026, 5, 20, 21), at(2026, 5, 20, 22), true),
+          sleep(at(2026, 5, 20, 23, 30), at(2026, 5, 21, 1), false),
+        ],
+        'wakeWindow', earlyNow, 14, 0,
+      ),
+    ).toEqual([]);
+  });
+
+  it('wakeWindow handles nested and overlapping sleeps without inflating gaps or flipping night wakes', () => {
+    // Short nap nested strictly inside a long night sleep: next gap measured from 06:00, not 23:00
+    expect(
+      buildTrend(
+        [
+          sleep(at(2026, 6, 4, 20), at(2026, 6, 5, 6), false),
+          sleep(at(2026, 6, 4, 22), at(2026, 6, 4, 23), true),
+          sleep(at(2026, 6, 5, 8), at(2026, 6, 5, 9), true),
+        ],
+        'wakeWindow', now, 30, 0,
+      ),
+    ).toEqual([{ t: at(2026, 6, 5, 0), value: 120 }]);
+
+    // Nested nap inside night sleep must not leak nap=true into the subsequent night→night wake
+    expect(
+      buildTrend(
+        [
+          sleep(at(2026, 6, 4, 20), at(2026, 6, 5, 4), false),
+          sleep(at(2026, 6, 4, 22), at(2026, 6, 4, 23), true),
+          sleep(at(2026, 6, 5, 4, 30), at(2026, 6, 5, 6), false),
+        ],
+        'wakeWindow', now, 30, 0,
+      ),
+    ).toEqual([]);
+
+    // Same-start sleeps: the longer enclosing night sleep wins regardless of input order
+    const night1 = sleep(at(2026, 6, 4, 0), at(2026, 6, 4, 3), false);
+    const shortNap = { ...sleep(at(2026, 6, 4, 3, 30), at(2026, 6, 4, 4), true), id: 's-short' };
+    const longNight = { ...sleep(at(2026, 6, 4, 3, 30), at(2026, 6, 4, 6), false), id: 's-long' };
+    const morningNap = sleep(at(2026, 6, 4, 8), at(2026, 6, 4, 9), true);
+    expect(buildTrend([night1, shortNap, longNight, morningNap], 'wakeWindow', now, 30, 0)).toEqual([
+      { t: at(2026, 6, 4, 0), value: 120 },
+    ]);
+    expect(buildTrend([night1, longNight, shortNap, morningNap], 'wakeWindow', now, 30, 0)).toEqual([
+      { t: at(2026, 6, 4, 0), value: 120 },
+    ]);
+
+    // Partial overlap advances prev to the furthest end
+    expect(
+      buildTrend(
+        [
+          sleep(at(2026, 6, 4, 9), at(2026, 6, 4, 10, 30), true),
+          sleep(at(2026, 6, 4, 10), at(2026, 6, 4, 11, 30), true),
+          sleep(at(2026, 6, 4, 13, 30), at(2026, 6, 4, 14, 30), true),
+        ],
+        'wakeWindow', now, 30, 0,
+      ),
+    ).toEqual([{ t: at(2026, 6, 4, 0), value: 120 }]);
+  });
+
+  it('wakeWindow ignores gaps ≥6h, in-progress sleeps, and omits windows with no valid gap', () => {
     // single sleep → no gaps → window omitted
     expect(buildTrend([sleep(at(2026, 6, 4, 20), at(2026, 6, 5, 6), false)], 'wakeWindow', now, 30)).toHaveLength(0);
+    // exactly 6h gap → excluded by strict < 6h cap
+    expect(
+      buildTrend(
+        [sleep(at(2026, 6, 3, 13), at(2026, 6, 3, 14), true), sleep(at(2026, 6, 3, 20), at(2026, 6, 4, 6), false)],
+        'wakeWindow', now, 30,
+      ),
+    ).toHaveLength(0);
     // two sleeps 8h apart → gap filtered as an outlier → window omitted
     expect(
       buildTrend(
@@ -254,6 +401,20 @@ describe('buildTrend', () => {
         'wakeWindow', now, 30,
       ),
     ).toHaveLength(0);
+    // 5h 59m gap → included
+    expect(
+      buildTrend(
+        [sleep(at(2026, 6, 3, 13), at(2026, 6, 3, 14), true), sleep(at(2026, 6, 3, 19, 59), at(2026, 6, 4, 6), false)],
+        'wakeWindow', now, 30,
+      ),
+    ).toEqual([{ t: at(2026, 6, 3, 12), value: 359 }]);
+    // in-progress sleep (end == null) excluded
+    const ongoing: Entry = {
+      id: 's-ongoing', childId: 'c1', type: 'sleep', start: at(2026, 6, 4, 13), end: null, nap: true, tags: [],
+    };
+    expect(
+      buildTrend([sleep(at(2026, 6, 4, 9), at(2026, 6, 4, 10), true), ongoing], 'wakeWindow', now, 30),
+    ).toEqual([]);
   });
 });
 

@@ -10,6 +10,7 @@ export interface Norm {
   buckets: NormBucket[];
   source: string;
   sourceUrl?: string;
+  description?: string;
   disclaimer: string;
 }
 
@@ -34,7 +35,9 @@ export const NORMS: Record<TrendMetric | 'wet' | 'dirty', Norm> = {
     buckets: [{ maxAgeDays: 5, lo: 4 }, { maxAgeDays: 3650, lo: 6 }] },
   // Sleep-consultant rules of thumb: independent guidance, NOT medical consensus
   // (no European or WHO body defines named "wake windows").
-  wakeWindow: { kind: 'ruleOfThumb', unit: 'min', source: 'Common sleep-consultant guidance', disclaimer: DISCLAIMER,
+  wakeWindow: { kind: 'ruleOfThumb', unit: 'min', source: 'Common sleep-consultant guidance',
+    description: 'Daytime awake stretches between sleeps; overnight wakes between night sleeps are excluded.',
+    disclaimer: DISCLAIMER,
     buckets: [{ maxAgeDays: 30, lo: 45, hi: 60 }, { maxAgeDays: 90, lo: 60, hi: 90 }, { maxAgeDays: 180, lo: 90, hi: 120 }, { maxAgeDays: 365, lo: 120, hi: 180 }] },
   longestStretch: { kind: 'ruleOfThumb', unit: 'h', source: 'Common sleep-consultant guidance', disclaimer: DISCLAIMER,
     buckets: [{ maxAgeDays: 30, lo: 2, hi: 4 }, { maxAgeDays: 90, lo: 4, hi: 6 }, { maxAgeDays: 180, lo: 6, hi: 9 }, { maxAgeDays: 365, lo: 8, hi: 11 }] },

@@ -84,6 +84,9 @@ export function TrendCard({ label, color, unit, value, delta, deltaGood, deltaNo
           />
           <View style={{ backgroundColor: t.surface, borderRadius: 18, padding: 20, gap: 8, width: '100%', maxWidth: 380 }}>
             <Txt weight={700} size={15}>{label}</Txt>
+            {norm.description ? (
+              <Txt weight={500} size={13} color={t.dim} style={{ lineHeight: 19 }}>{norm.description}</Txt>
+            ) : null}
             {norm.source ? (
               <Txt weight={500} size={13} color={t.dim}>
                 Source:{' '}
