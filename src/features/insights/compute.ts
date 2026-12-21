@@ -217,27 +217,45 @@ export function buildTrend(entries: Entry[], metric: TrendMetric, now: number, r
     return [...msByWin.entries()].sort((a, b) => a[0] - b[0]).map(([t, ms]) => ({ t, value: ms / HOUR }));
   }
 
-  // Bucketed by the window a sleep STARTS in: a continuous stretch and the awake gaps
-  // around it are single things, not durations to apportion.
-  const byWin = new Map<number, { start: number; end: number }[]>();
+  if (metric === 'wakeWindow') {
+    // Pair consecutive completed sleeps globally before bucketing so awake stretches
+    // crossing originHour are preserved, and look back 6h before cutoff so the first
+    // window in range doesn't drop a gap whose preceding sleep ended just before cutoff.
+    const sleeps: { start: number; end: number; nap: boolean }[] = [];
+    for (const e of entries) {
+      if (e.type !== 'sleep' || e.end == null || e.end <= e.start || e.end < cutoff - 6 * HOUR) continue;
+      sleeps.push({ start: e.start, end: e.end, nap: e.nap });
+    }
+    if (sleeps.length < 2) return [];
+    // Sort by start ascending; on equal start put the longer enclosing sleep first so a
+    // shorter nested sleep doesn't steal its gap or override its nap flag.
+    sleeps.sort((a, b) => a.start - b.start || b.end - a.end || Number(b.nap) - Number(a.nap));
+
+    const gapsByWin = new Map<number, number[]>();
+    let prev = sleeps[0];
+    for (let i = 1; i < sleeps.length; i++) {
+      const curr = sleeps[i];
+      const gap = curr.start - prev.end;
+      if (gap > 0 && gap < 6 * HOUR && (prev.nap || curr.nap) && curr.start >= cutoff) {
+        const w = windowStart(curr.start, originHour);
+        (gapsByWin.get(w) ?? gapsByWin.set(w, []).get(w)!).push(gap);
+      }
+      if (curr.end > prev.end) prev = curr;
+    }
+    return [...gapsByWin.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([t, gaps]) => ({ t, value: gaps.reduce((s, g) => s + g, 0) / gaps.length / 60000 }));
+  }
+
+  // Bucketed by the window a sleep STARTS in: a continuous stretch is a single thing,
+  // not a duration to apportion.
+  const maxByWin = new Map<number, number>();
   for (const e of entries) {
     if (e.type !== 'sleep' || e.end == null || e.end < cutoff) continue;
     const w = windowStart(e.start, originHour);
-    (byWin.get(w) ?? byWin.set(w, []).get(w)!).push({ start: e.start, end: e.end });
+    const dur = e.end - e.start;
+    const cur = maxByWin.get(w);
+    if (cur == null || dur > cur) maxByWin.set(w, dur);
   }
-  const out: TrendPoint[] = [];
-  for (const [w, sleeps] of [...byWin.entries()].sort((a, b) => a[0] - b[0])) {
-    sleeps.sort((a, b) => a.start - b.start);
-    if (metric === 'longestStretch') {
-      out.push({ t: w, value: Math.max(...sleeps.map((x) => x.end - x.start)) / HOUR });
-    } else {
-      const gaps: number[] = [];
-      for (let i = 1; i < sleeps.length; i++) {
-        const gap = sleeps[i].start - sleeps[i - 1].end;
-        if (gap > 0 && gap < 6 * HOUR) gaps.push(gap);
-      }
-      if (gaps.length) out.push({ t: w, value: gaps.reduce((s, g) => s + g, 0) / gaps.length / 60000 });
-    }
-  }
-  return out;
+  return [...maxByWin.entries()].sort((a, b) => a[0] - b[0]).map(([t, ms]) => ({ t, value: ms / HOUR }));
 }
