@@ -5,7 +5,7 @@
  * minutes. Controlled and pure: all state lives in the parent.
  */
 
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { TextInput, useWindowDimensions, View } from 'react-native';
 
 import { DayPicker } from '@/components/DayPicker';
@@ -37,6 +37,7 @@ export function TimeAdjuster({ mode, value, now, color, onChange, showRelative =
   // Only for the nudge cap below. react-native-web pins this to 1, so web layout is unaffected.
   const { fontScale } = useWindowDimensions();
   const [text, setText] = useState<string | null>(null); // null = not editing
+  const inputRef = useRef<TextInput>(null);
   const [calendar, setCalendar] = useState(false);
 
   const display = mode === 'clock' ? fmtClock(value) : fmtDur(value);
@@ -51,6 +52,15 @@ export function TimeAdjuster({ mode, value, now, color, onChange, showRelative =
       const min = parseDurationInput(raw);
       if (min != null) onChange(min);
     }
+  };
+
+  const handleTextChange = (v: string) => {
+    setText(v);
+    // selectTextOnFocus leaves the old value selected after the focus clear, which
+    // swallows the FIRST typed digit ("2050" comes out as "050"). Moving the caret to
+    // the end on every keystroke fixes that while keeping the base app's first-focus
+    // caret behaviour (whole value selected).
+    inputRef.current?.setNativeProps({ selection: { start: v.length, end: v.length } });
   };
 
   const step = (deltaMin: number) => {
@@ -99,9 +109,12 @@ export function TimeAdjuster({ mode, value, now, color, onChange, showRelative =
     // now leads its panel and this sits last, where that margin was dead space.
     <View style={{ backgroundColor: t.bg, borderWidth: 1.5, borderColor: t.line, borderRadius: 16, padding: 12, gap: 10 }}>
       <TextInput
+        ref={inputRef}
         value={text ?? display}
         onFocus={() => setText('')}
-        onChangeText={setText}
+        onChangeText={handleTextChange}
+        // While editing, keep the caret pinned to the end of the typed text.
+        selection={text != null ? { start: text.length, end: text.length } : undefined}
         onBlur={() => text != null && commitText(text)}
         onSubmitEditing={() => text != null && commitText(text)}
         placeholder={display}
