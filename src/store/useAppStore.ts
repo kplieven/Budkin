@@ -42,7 +42,7 @@ import {
   updateMeasurementOnServer,
   updateTimerOnServer,
 } from '@/data/repository';
-import { reconcileTimers } from '@/data/serverTimers';
+import { encodeTimerName, reconcileTimers, sameTimer } from '@/data/serverTimers';
 import { matchServerChild, uploadUnsynced, type UploadDeps } from '@/data/sync';
 import { ApiError, isHiddenTag, normalizeServerUrl } from '@/api/client';
 import { nextChildColor } from '@/lib/color';
@@ -888,10 +888,10 @@ export function carryOverIncomplete<T extends { id: string; childId: string }>(
  * every queued entry whose `childId` only the local list could resolve.
  *
  * Callers gather `local` AFTER their fetch, never from a pre-fetch snapshot: a record
- * written mid-request is in neither the answer nor that snapshot. Two exceptions are
- * deliberate: `refresh` reads `local.timers` BEFORE its fetch so a widget start/stop
- * reconciles even when the server is unreachable, and the `*Before` snapshots are
- * pre-fetch because they tell a mid-flight write apart from a server-side change.
+ * written mid-request is in neither the answer nor that snapshot. For timers, `refresh`
+ * merges in-app changes since fetch start onto the pre-fetch disk read so BOTH widget
+ * out-of-band start/stop and in-app mid-fetch mutations survive; the `*Before` snapshots
+ * are pre-fetch because they tell a mid-flight write apart from a server-side change.
  */
 function applyServerLoad(
   set: Set,
@@ -912,6 +912,9 @@ function applyServerLoad(
      *  mid-request apart from one deleted server-side. */
     childrenBefore?: Child[];
     measurementsBefore?: Measurement[];
+    timersBefore?: Timer[];
+    deletedTimerServerIds?: ReadonlySet<number>;
+    editedTimerServerIds?: ReadonlySet<number>;
   },
   extra: Partial<AppState> = {},
 ): void {
@@ -971,7 +974,10 @@ function applyServerLoad(
     timers:
       data.timers == null
         ? local.timers
-        : reconcileTimers(local.timers, remapChildIds(data.timers, reconciledChildren)),
+        : reconcileTimers(local.timers, remapChildIds(data.timers, reconciledChildren), local.timersBefore, {
+            deletedServerIds: local.deletedTimerServerIds,
+            editedServerIds: local.editedTimerServerIds,
+          }),
     // Also after the spread, for a different reason: the answer is right but PARTIAL.
     // It names only the children that have ever been fed, so spreading it wholesale
     // would drop the prefill of every child who has not.
@@ -1014,6 +1020,151 @@ async function pushBathRhythm(get: Get, childId: string, rhythm: BathRhythm): Pr
   }
 }
 
+// In-flight timer server mutations:
+// - `timerSyncGen`: monotonically incremented on `disconnect()`, `enterLocal()`, and
+//   cross-origin `connect()` so in-flight timer mutations from a prior session cannot
+//   mutate state, decrement the new session's refcounts, or leak into `pendingOps`.
+// - `timerCreatesInFlight`: prevents `flushUnsynced` (triggered by `refresh()` or reconnect)
+//   from firing a second POST while `mirrorTimerCreate` is still awaiting the first one.
+// - `timerEditsInFlight` / `timerDeletesInFlight`: refcounted by `serverId` so a `refresh()`
+//   whose GET started before an in-flight PATCH/DELETE landed cannot revert or resurrect it.
+// - `deletedTimersDuringRefresh` / `editedTimersDuringRefresh`: record every timer `serverId`
+//   deleted or edited before/during a `refresh()`, even if the mutation settles before
+//   the stale GET returns.
+let timerSyncGen = 0;
+const timerCreatesInFlight = new Set<string>();
+const timerEditsInFlight = new Map<number, number>();
+const timerDeletesInFlight = new Map<number, number>();
+let deletedTimersDuringRefresh: globalThis.Set<number> | null = null;
+let editedTimersDuringRefresh: globalThis.Set<number> | null = null;
+let timerSavePending: Promise<void> | null = null;
+
+function incInFlight(map: Map<number, number>, id: number): void {
+  map.set(id, (map.get(id) ?? 0) + 1);
+}
+
+function decInFlight(map: Map<number, number>, id: number): void {
+  const n = (map.get(id) ?? 0) - 1;
+  if (n <= 0) map.delete(id);
+  else map.set(id, n);
+}
+
+function pendingTimerMutationIds(
+  ops: PendingOp[],
+  deletedSeed?: Iterable<number>,
+  editedSeed?: Iterable<number>,
+): { deletedTimerServerIds: globalThis.Set<number>; editedTimerServerIds: globalThis.Set<number> } {
+  const deletedTimerServerIds = new Set<number>(deletedSeed);
+  const editedTimerServerIds = new Set<number>(editedSeed);
+  for (const op of ops) {
+    if (op.op === 'delete' && op.entity === 'timer') deletedTimerServerIds.add(op.serverId);
+    else if (op.op === 'update' && op.entity === 'timer' && op.payload.serverId != null) {
+      editedTimerServerIds.add(op.payload.serverId);
+    }
+  }
+  return { deletedTimerServerIds, editedTimerServerIds };
+}
+
+/** Combine an out-of-band disk snapshot (`diskAtStart`, which captures home-screen widget
+ *  start/stop changes written while the app was backgrounded) with any in-app timer
+ *  mutations that occurred between `memAtStart` and `curTimers`. */
+function mergeInAppTimerChanges(diskAtStart: Timer[], memAtStart: Timer[], curTimers: Timer[]): Timer[] {
+  if (curTimers === memAtStart) return diskAtStart;
+  const memBeforeById = new Map(memAtStart.map((t) => [t.id, t]));
+  const diskById = new Map(diskAtStart.map((t) => [t.id, t]));
+  const curIds = new Set(curTimers.map((t) => t.id));
+  const out: Timer[] = [];
+
+  for (const d of diskAtStart) {
+    if (!memBeforeById.has(d.id) && !curIds.has(d.id)) {
+      out.push(d);
+    }
+  }
+  for (const cur of curTimers) {
+    const before = memBeforeById.get(cur.id);
+    if (!before || !sameTimer(cur, before) || diskById.has(cur.id)) {
+      out.push(cur);
+    }
+  }
+  return out;
+}
+
+function deleteTimerOnServerTracked(
+  conn: Extract<Connection, { mode: 'server' }>,
+  serverId: number,
+  queueOnFail: boolean,
+  gen: number = timerSyncGen,
+): void {
+  incInFlight(timerDeletesInFlight, serverId);
+  deletedTimersDuringRefresh?.add(serverId);
+  void deleteTimerFromServer(conn, serverId)
+    .catch(() =>
+      queueOnFail && gen === timerSyncGen
+        ? addPendingOp({ op: 'delete', entity: 'timer', serverId })
+        : undefined,
+    )
+    .finally(() => {
+      if (gen === timerSyncGen) decInFlight(timerDeletesInFlight, serverId);
+    });
+}
+
+/** Push one unsynced local timer to the server, coordinating via `timerCreatesInFlight`
+ *  so `mirrorTimerCreate` and `flushUnsynced` never fire duplicate POSTs. Deduplicates
+ *  against a racing GET, replays edits made while the POST was in flight, and cleans up
+ *  an orphan if the timer was stopped or discarded before the POST resolved. */
+async function pushLocalTimer(
+  get: Get,
+  set: Set,
+  conn: Extract<Connection, { mode: 'server' }>,
+  timer: Timer,
+  childServerId: number,
+): Promise<number | undefined> {
+  if (timerCreatesInFlight.has(timer.id)) return undefined;
+  const gen = timerSyncGen;
+  const sentName = encodeTimerName(timer);
+  const sentStart = timer.start;
+  timerCreatesInFlight.add(timer.id);
+  let serverId: number | undefined;
+  try {
+    serverId = await pushTimerToServer(conn, timer, childServerId);
+  } finally {
+    if (gen === timerSyncGen) timerCreatesInFlight.delete(timer.id);
+  }
+  if (serverId == null || gen !== timerSyncGen) return undefined;
+
+  const cur = get();
+  const curConn = cur.connection;
+  const sameServer =
+    curConn?.mode === 'server' && normalizeServerUrl(curConn.serverUrl) === normalizeServerUrl(conn.serverUrl);
+  if (!sameServer) return serverId;
+
+  if (cur.timers.some((t) => t.id === timer.id)) {
+    set((st) => ({
+      timers: st.timers
+        .filter((t) => t.id === timer.id || t.serverId !== serverId)
+        .map((t) => (t.id === timer.id ? { ...t, serverId } : t)),
+    }));
+    const stamped = get().timers.find((t) => t.id === timer.id);
+    if (stamped && (encodeTimerName(stamped) !== sentName || stamped.start !== sentStart)) {
+      mirrorTimerEdit(get, stamped);
+    }
+  } else {
+    // Stopped/discarded during the POST: drop any copy a racing GET inserted and clean up
+    // the orphan on the server, mirroring `mirrorTimerDelete` so offline/failed deletes
+    // are queued rather than resurrecting on the next refresh.
+    if (cur.timers.some((t) => t.serverId === serverId)) {
+      set((st) => ({ timers: st.timers.filter((t) => t.serverId !== serverId) }));
+    }
+    deletedTimersDuringRefresh?.add(serverId);
+    if (cur.offline) {
+      void addPendingOp({ op: 'delete', entity: 'timer', serverId });
+    } else {
+      deleteTimerOnServerTracked(curConn, serverId, true, gen);
+    }
+  }
+  return serverId;
+}
+
 /** Mirror a freshly-created local timer to the server. If the timer was stopped or
  *  discarded before the POST resolved, delete the orphan the POST created. */
 function mirrorTimerCreate(get: Get, set: Set, timerId: string): void {
@@ -1021,7 +1172,8 @@ function mirrorTimerCreate(get: Get, set: Set, timerId: string): void {
   const conn = s.connection;
   if (!conn || conn.mode !== 'server' || s.offline) return;
   const timer = s.timers.find((t) => t.id === timerId);
-  if (!timer) return;
+  if (!timer || timer.serverId != null || timerCreatesInFlight.has(timer.id)) return;
+  const gen = timerSyncGen;
   // A fresh retry budget: a timer started an hour after a failure isn't stuck with a
   // spent one.
   timerRetryAttempt = 0;
@@ -1033,37 +1185,38 @@ function mirrorTimerCreate(get: Get, set: Set, timerId: string): void {
     scheduleUnsyncedTimerFlush(get);
     return;
   }
-  void pushTimerToServer(conn, timer, child.serverId)
+  void pushLocalTimer(get, set, conn, timer, child.serverId)
     .then((serverId) => {
-      if (serverId == null) {
-        scheduleUnsyncedTimerFlush(get);
-        return;
-      }
-      if (get().timers.some((t) => t.id === timerId)) {
-        set((st) => ({ timers: st.timers.map((t) => (t.id === timerId ? { ...t, serverId } : t)) }));
-      } else {
-        // Stopped/discarded during the POST: clean up the orphan.
-        void deleteTimerFromServer(conn, serverId).catch(() => {});
-      }
+      if (serverId == null && gen === timerSyncGen) scheduleUnsyncedTimerFlush(get);
     })
     .catch((e) => {
+      if (gen !== timerSyncGen) return;
       console.warn('[timers] create failed, retrying:', e);
       scheduleUnsyncedTimerFlush(get);
     });
 }
 
 /** Mirror an edit to an already-synced timer: PATCH online, queue offline. An unsynced
- *  timer needs nothing here; its eventual create encodes the current fields. */
+ *  timer needs nothing here; its eventual create encodes the current fields (or replays
+ *  the edit if modified while its create POST was already in flight). */
 function mirrorTimerEdit(get: Get, timer: Timer): void {
   const s = get();
   const conn = s.connection;
   if (!conn || conn.mode !== 'server' || timer.serverId == null) return;
+  const serverId = timer.serverId;
+  const gen = timerSyncGen;
+  editedTimersDuringRefresh?.add(serverId);
   if (s.offline) {
     void addPendingOp({ op: 'update', entity: 'timer', payload: timer });
   } else {
-    void updateTimerOnServer(conn, timer).catch(() => {
-      void addPendingOp({ op: 'update', entity: 'timer', payload: timer });
-    });
+    incInFlight(timerEditsInFlight, serverId);
+    void updateTimerOnServer(conn, timer)
+      .catch(() =>
+        gen === timerSyncGen ? addPendingOp({ op: 'update', entity: 'timer', payload: timer }) : undefined,
+      )
+      .finally(() => {
+        if (gen === timerSyncGen) decInFlight(timerEditsInFlight, serverId);
+      });
   }
 }
 
@@ -1121,15 +1274,15 @@ function buildTimerFromDraft(
 
 /** Mirror a stop/discard: delete the server timer online, queue it offline. */
 function mirrorTimerDelete(get: Get, timer: Timer): void {
-  const conn = get().connection;
+  const s = get();
+  const conn = s.connection;
   if (!conn || conn.mode !== 'server' || timer.serverId == null) return;
-  if (get().offline) {
-    void addPendingOp({ op: 'delete', entity: 'timer', serverId: timer.serverId });
+  const serverId = timer.serverId;
+  deletedTimersDuringRefresh?.add(serverId);
+  if (s.offline) {
+    void addPendingOp({ op: 'delete', entity: 'timer', serverId });
   } else {
-    const serverId = timer.serverId;
-    void deleteTimerFromServer(conn, serverId).catch(() => {
-      void addPendingOp({ op: 'delete', entity: 'timer', serverId });
-    });
+    deleteTimerOnServerTracked(conn, serverId, true, timerSyncGen);
   }
 }
 
@@ -1270,12 +1423,12 @@ function scheduleUnsyncedTimerFlush(get: Get): void {
   }, delay);
 }
 
-/** Drop any scheduled timer retry. Tests only: the handle is module state, so without
- *  this a chain armed by one test fires during a later one. */
+/** Drop any scheduled timer retry and invalidate in-flight timer sync state. Tests only:
+ *  these are module-level latches, so without this work armed by one test leaks into a
+ *  later one. */
 export function resetTimerRetryForTests(): void {
-  if (timerRetryHandle) clearTimeout(timerRetryHandle);
-  timerRetryHandle = undefined;
-  timerRetryAttempt = 0;
+  resetTimerSyncSession();
+  timerSavePending = null;
 }
 
 /** The write queue's twin of `scheduleUnsyncedTimerFlush`: `commitWrite` makes a
@@ -1340,6 +1493,22 @@ let flushQueueInFlight: Promise<void> | null = null;
 // The op-log twin. Foregrounding fires `refresh()` and `setNetworkOnline` within
 // milliseconds of each other, so two concurrent runs are the ordinary case.
 let flushPendingOpsInFlight: Promise<void> | null = null;
+
+/** Invalidate all in-flight timer sync work from the outgoing server session so a late
+ *  settlement cannot touch the next session's state, refcounts, or `pendingOps`. */
+function resetTimerSyncSession(): void {
+  timerSyncGen += 1;
+  if (timerRetryHandle) clearTimeout(timerRetryHandle);
+  timerRetryHandle = undefined;
+  timerRetryAttempt = 0;
+  timerCreatesInFlight.clear();
+  timerEditsInFlight.clear();
+  timerDeletesInFlight.clear();
+  deletedTimersDuringRefresh = null;
+  editedTimersDuringRefresh = null;
+  refreshInFlight = null;
+  flushPendingOpsInFlight = null;
+}
 
 export const useAppStore = create<AppStore>((set, get) => ({
   connection: null,
@@ -1699,87 +1868,122 @@ export const useAppStore = create<AppStore>((set, get) => ({
       if (push && !get().offline) pushPending(get);
       return;
     }
+    const gen = timerSyncGen;
     const run = (async () => {
-      // Timers can be mutated out-of-band by the home-screen widget while the app is warm,
-      // so re-read the on-device copy. Done up front so a widget-stopped nap reconciles
-      // even when the server is unreachable.
-      const localTimers = await loadTimers();
+      // Seed from any timer DELETE/PATCH already in flight (and start capturing any new
+      // ones) BEFORE awaiting `timerSavePending` or `loadTimers()`, so a mutation that
+      // began before or during the pre-fetch disk reads and settles before `loadFromServer`
+      // returns cannot be resurrected/reverted by a stale GET.
+      const deletedDuring = new Set<number>(timerDeletesInFlight.keys());
+      const editedDuring = new Set<number>(timerEditsInFlight.keys());
+      deletedTimersDuringRefresh = deletedDuring;
+      editedTimersDuringRefresh = editedDuring;
       try {
-        // Every child's records come back, not just the selected one's. The id passed here
-        // does not steer the fetch, it only nominates the answer's `selectedChildId`.
-        const data = await loadFromServer(
-          conn,
-          childServerIdFor(s.children, s.selectedChildId),
-          opts?.historySinceMs ?? get().historySinceMs ?? recentHistorySince(Date.now()),
-          get().notesVisibleCounts,
-        );
-        // This reload replaces `entries` wholesale, and an entry that has not flushed yet is
-        // not in the server data. Read AFTER the fetch so an entry logged mid-request is
-        // included; `flushQueue` drops one from the file the moment the server accepts it,
-        // so nothing here can duplicate a loaded row.
-        const q = await loadQueue();
-        // Read at APPLY time, not from the pre-fetch `s`: everything written mid-request is
-        // missing from that snapshot, and applying the answer over it silently undoes the
-        // write. Returning from the OS image picker is exactly this window, since it
-        // backgrounds the app and AppState 'active' fires this refresh.
-        const cur = get();
-        applyServerLoad(
-          set,
-          data,
-          {
-            children: cur.children,
-            // Pre-fetch snapshots: the difference is the mid-flight write to preserve, such
-            // as a measurement whose push stamped a `serverId` before the apply.
-            childrenBefore: s.children,
-            entries: cur.entries,
-            measurements: cur.measurements,
-            measurementsBefore: s.measurements,
-            treatments: cur.treatments,
-            selectedChildId: cur.selectedChildId,
-            timers: localTimers,
-            lastFeed: cur.lastFeed,
-            bathRhythms: cur.bathRhythms,
-            legacyRhythm: cur.legacyRhythm,
-            q,
-            notesHasOlder: cur.notesHasOlder,
-          },
-          { connected: true, offline: false, networkOnline: true, historyOlderError: false },
-        );
-        // Seeding is a WRITE, so it rides `push` too. Skipping a round costs nothing:
-        // it only seeds children the server has no rhythm note for, and hydrate,
-        // connect and adopt all seed as well.
-        if (push) void get().seedServerBathRhythms(data.bathRhythms);
-      } catch (e) {
-        if (e instanceof ApiError && (e.status === 401 || e.status === 403)) {
-          await clearConnection();
-          set({
-            connection: null,
-            connected: false,
-            connectError: 'Session expired — please reconnect.',
-            profile: null,
-            profileLoaded: false,
-            profileError: false,
-            profileLoading: false,
-            tags: [],
-            tagsLoaded: false,
-            tagsLoading: false,
-          });
-        } else {
-          // Still reconcile local timers so a widget start/stop shows while offline.
-          set({ offline: true, timers: localTimers });
+        // Wait for any in-flight in-app `saveTimers` write to finish before reading disk, so
+        // `loadTimers()` never sees a pre-write snapshot and mistakes a just-started timer
+        // for a widget stop.
+        while (timerSavePending) await timerSavePending;
+        if (gen !== timerSyncGen) return;
+        // Timers can be mutated out-of-band by the home-screen widget while the app is warm,
+        // so re-read the on-device copy. Done up front so a widget-stopped nap reconciles
+        // even when the server is unreachable, while pairing it with `memTimersBefore` lets
+        // us keep every timer started, edited, stamped, or stopped in-app during the fetch.
+        const memTimersBefore = get().timers;
+        const diskTimers = await loadTimers();
+        if (gen !== timerSyncGen) return;
+        try {
+          // Every child's records come back, not just the selected one's. The id passed here
+          // does not steer the fetch, it only nominates the answer's `selectedChildId`.
+          const data = await loadFromServer(
+            conn,
+            childServerIdFor(s.children, s.selectedChildId),
+            opts?.historySinceMs ?? get().historySinceMs ?? recentHistorySince(Date.now()),
+            get().notesVisibleCounts,
+          );
+          if (gen !== timerSyncGen) return;
+          // This reload replaces `entries` wholesale, and an entry that has not flushed yet is
+          // not in the server data. Read AFTER the fetch so an entry logged mid-request is
+          // included; `flushQueue` drops one from the file the moment the server accepts it,
+          // so nothing here can duplicate a loaded row. Also read `pendingOps` so offline
+          // timer deletes/edits aren't temporarily reverted before `pushPending` replays them.
+          const [q, ops] = await Promise.all([loadQueue(), loadPendingOps()]);
+          if (gen !== timerSyncGen) return;
+          // Read at APPLY time, not from the pre-fetch `s`: everything written mid-request is
+          // missing from that snapshot, and applying the answer over it silently undoes the
+          // write. Returning from the OS image picker is exactly this window, since it
+          // backgrounds the app and AppState 'active' fires this refresh.
+          const cur = get();
+          const { deletedTimerServerIds, editedTimerServerIds } = pendingTimerMutationIds(
+            ops,
+            [...deletedDuring, ...timerDeletesInFlight.keys()],
+            [...editedDuring, ...timerEditsInFlight.keys()],
+          );
+          applyServerLoad(
+            set,
+            data,
+            {
+              children: cur.children,
+              // Pre-fetch snapshots: the difference is the mid-flight write to preserve, such
+              // as a measurement or timer whose push stamped a `serverId` before the apply.
+              childrenBefore: s.children,
+              entries: cur.entries,
+              measurements: cur.measurements,
+              measurementsBefore: s.measurements,
+              treatments: cur.treatments,
+              selectedChildId: cur.selectedChildId,
+              timers: mergeInAppTimerChanges(diskTimers, memTimersBefore, cur.timers),
+              timersBefore: diskTimers,
+              deletedTimerServerIds,
+              editedTimerServerIds,
+              lastFeed: cur.lastFeed,
+              bathRhythms: cur.bathRhythms,
+              legacyRhythm: cur.legacyRhythm,
+              q,
+              notesHasOlder: cur.notesHasOlder,
+            },
+            { connected: true, offline: false, networkOnline: true, historyOlderError: false },
+          );
+          // Seeding is a WRITE, so it rides `push` too. Skipping a round costs nothing:
+          // it only seeds children the server has no rhythm note for, and hydrate,
+          // connect and adopt all seed as well.
+          if (push) void get().seedServerBathRhythms(data.bathRhythms);
+        } catch (e) {
+          if (gen !== timerSyncGen) return;
+          if (e instanceof ApiError && (e.status === 401 || e.status === 403)) {
+            await clearConnection();
+            set({
+              connection: null,
+              connected: false,
+              connectError: 'Session expired — please reconnect.',
+              profile: null,
+              profileLoaded: false,
+              profileError: false,
+              profileLoading: false,
+              tags: [],
+              tagsLoaded: false,
+              tagsLoading: false,
+            });
+          } else {
+            // Still reconcile local timers so a widget start/stop shows while offline,
+            // without overwriting timers mutated in-app while the failed fetch was in flight.
+            set({ offline: true, timers: mergeInAppTimerChanges(diskTimers, memTimersBefore, get().timers) });
+          }
         }
+      } finally {
+        if (deletedTimersDuringRefresh === deletedDuring) deletedTimersDuringRefresh = null;
+        if (editedTimersDuringRefresh === editedDuring) editedTimersDuringRefresh = null;
       }
     })();
     refreshInFlight = run;
     try {
       await run;
     } finally {
-      refreshInFlight = null;
+      if (refreshInFlight === run) refreshInFlight = null;
     }
     // AFTER the pull settles, not inside it. `offline` is false only on the success
     // path, so a failed pull pushes nothing, and a 401 has cleared the connection that
     // every flush re-checks.
-    if (push && !get().offline) pushPending(get);
+    if (push && gen === timerSyncGen && !get().offline) pushPending(get);
   },
   loadOlderHistory: async () => {
     const initial = get();
@@ -1865,6 +2069,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       // safe when the local data came from this server. The origin label lives with the
       // DATA, so it survives the 401 gap that clears the connection.
       const s = get();
+      if (!sameOrigin) resetTimerSyncSession();
       const local = !sameOrigin
         ? { children: [], entries: [], measurements: [], selectedChildId: '', lastFeed: {} }
         : s.children.length > 0
@@ -1883,9 +2088,18 @@ export const useAppStore = create<AppStore>((set, get) => ({
               lastFeed: saved?.lastFeed ?? {},
             };
       // Read AFTER the fetch, mirroring `refresh`. The queue is deliberately NOT
-      // origin-gated: a cross-origin queued entry cannot flush anyway.
-      const q = await loadQueue();
-      const localTimers = await loadTimers();
+      // origin-gated: a cross-origin queued entry cannot flush anyway. Pending ops ARE
+      // origin-gated for timer reconcile so a foreign server's numeric timer ids cannot
+      // collide with this server's.
+      while (timerSavePending) await timerSavePending;
+      const [q, localTimers, ops] = await Promise.all([
+        loadQueue(),
+        loadTimers(),
+        sameOrigin ? loadPendingOps() : Promise.resolve<PendingOp[]>([]),
+      ]);
+      const timerGuards = sameOrigin
+        ? pendingTimerMutationIds(ops, timerDeletesInFlight.keys(), timerEditsInFlight.keys())
+        : undefined;
       applyServerLoad(
         set,
         data,
@@ -1895,6 +2109,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
           // Another origin's timers must not reconcile against this server's, EXCEPT
           // when the timers fetch failed (null): that is about the fetch, not id space.
           timers: sameOrigin || data.timers == null ? localTimers : [],
+          deletedTimerServerIds: timerGuards?.deletedTimerServerIds,
+          editedTimerServerIds: timerGuards?.editedTimerServerIds,
           // Kept across origins, unlike timers: a rhythm is keyed by CHILD id, so a
           // foreign one is an inert orphan key rather than a wrong answer, and the same
           // reasoning already keeps them through a disconnect purge.
@@ -2029,6 +2245,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
     // from one the server changed.
     const childrenBefore = get().children;
     const measurementsBefore = get().measurements;
+    const timersBefore = get().timers;
     const data = await loadFromServer(conn, undefined, cachedHistorySince(result.entries, Date.now()));
     // Read AFTER the fetch, like `connect` and `refresh`. That window is real, not
     // theoretical: `BottomSheet`'s scrim has no busy gate, so a tap outside dismisses
@@ -2036,6 +2253,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
     const localChildren = get().children;
     const localEntries = get().entries;
     const localMeasurements = get().measurements;
+    const localTimers = get().timers;
     const localSelectedChildId = get().selectedChildId;
     // The children just uploaded kept their local ids, and entries/measurements still
     // reference those, so `data.children` as-is would swap in server ids and orphan them.
@@ -2070,8 +2288,15 @@ export const useAppStore = create<AppStore>((set, get) => ({
         () => 'treatment',
       ),
       // A null `timers` is "the fetch failed, unknown" and must never land in state
-      // through the `...data` spread above.
-      timers: data.timers == null ? get().timers : remapChildIds(data.timers, reconciledChildren),
+      // through the `...data` spread above. Reconcile against `localTimers` (and
+      // `timersBefore`) so a timer running before or started during the adopt reload survives.
+      timers:
+        data.timers == null
+          ? localTimers
+          : reconcileTimers(localTimers, remapChildIds(data.timers, reconciledChildren), timersBefore, {
+              deletedServerIds: timerDeletesInFlight.size > 0 ? new Set(timerDeletesInFlight.keys()) : undefined,
+              editedServerIds: timerEditsInFlight.size > 0 ? new Set(timerEditsInFlight.keys()) : undefined,
+            }),
       // AFTER the spread: the answer names only the children that have ever been fed,
       // so taking it wholesale would drop the prefill of every child who has not.
       lastFeed: mergeLastFeed(get().lastFeed, data.lastFeed, reconciledChildren),
@@ -2094,6 +2319,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
     return { status: 'done' };
   },
   enterLocal: async () => {
+    resetTimerSyncSession();
     const conn: Connection = { mode: 'local' };
     const e = await loadEntities();
     set({
@@ -2130,6 +2356,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
     void clearPendingPhotos().then(() => sweepChildPhotos(get().children));
   },
   disconnect: () => {
+    resetTimerSyncSession();
     void clearConnection();
     void clearQueue();
     void clearEntities();
@@ -2229,103 +2456,129 @@ export const useAppStore = create<AppStore>((set, get) => ({
       const s = get();
       const conn = s.connection;
       if (!conn || conn.mode !== 'server' || s.offline) return;
+      const gen = timerSyncGen;
       const ops = await loadPendingOps();
-      if (ops.length === 0) return;
+      if (ops.length === 0 || gen !== timerSyncGen) return;
       for (const op of ops) {
+        if (gen !== timerSyncGen) break;
         // On success, compare-and-clear against the record this pass actually sent, so a
         // photo re-picked mid-round-trip is left for its own push; on a terminal 404 clear
         // unconditionally, since a record left behind strands its file forever.
         let consumedPhoto: PendingPhoto | undefined;
         let childGone = false;
+        // Hold the timer in-flight refcount across BOTH the server call and `removePendingOp`
+        // so a concurrent `refresh()` has zero gap between server completion and disk removal.
+        const trackedTimerDeleteId = op.op === 'delete' && op.entity === 'timer' ? op.serverId : null;
+        const trackedTimerEditId =
+          op.op === 'update' && op.entity === 'timer' && op.payload.serverId != null ? op.payload.serverId : null;
+        if (trackedTimerDeleteId != null) {
+          incInFlight(timerDeletesInFlight, trackedTimerDeleteId);
+          deletedTimersDuringRefresh?.add(trackedTimerDeleteId);
+        }
+        if (trackedTimerEditId != null) {
+          incInFlight(timerEditsInFlight, trackedTimerEditId);
+          editedTimersDuringRefresh?.add(trackedTimerEditId);
+        }
         try {
+          try {
+            if (op.op === 'update' && op.entity === 'child') {
+              // Address the child by the slug state holds RIGHT NOW, not the one frozen into
+              // the payload at enqueue time. Two offline renames queue two ops both carrying
+              // the ORIGINAL slug; replaying the first moves the slug, so the second would
+              // 404 forever and the op log would never drain.
+              const live = get().children.find((c) => c.id === op.payload.id);
+              const payload = live?.slug ? { ...op.payload, slug: live.slug } : op.payload;
+              // Reopened from the document directory, which is why it is still there: the
+              // file the picker handed back lived in Android's evictable cache.
+              const { change, consumed } = await pendingPhotoChange(op.payload.id);
+              consumedPhoto = consumed;
+              const res = await updateChildOnServer(conn, payload, change);
+              // A replayed rename moves the slug server-side, and the child endpoints are
+              // keyed by it, so re-stamp it here or the next delete 404s and the child
+              // comes back.
+              const slug = res?.slug;
+              if (slug || change.kind !== 'none') {
+                set((st) => ({
+                  children: st.children.map((c) => {
+                    if (c.id !== op.payload.id) return c;
+                    const next = slug ? { ...c, slug } : c;
+                    if (change.kind === 'none') return next;
+                    // On a remove, `null` IS the answer; on a set it means the server
+                    // stored nothing, and taking it would discard the only copy left.
+                    const picture = change.kind === 'remove' ? (res?.picture ?? null) : (res?.picture ?? c.picture);
+                    return { ...next, picture };
+                  }),
+                }));
+              }
+              // Gender lives in its own `gender`-tagged note, so replay it as a second
+              // write, AFTER the slug re-stamp and deliberately NOT caught: a failure
+              // re-queues the whole op, and the child PATCH is idempotent.
+              if (payload.serverId != null) {
+                await setChildGenderOnServer(conn, payload.serverId, payload.gender, Date.now());
+              }
+            } else if (op.op === 'update' && op.entity === 'measurement') {
+              const childServerId = childServerIdFor(s.children, op.payload.childId);
+              // Child not on the server: fall through to the catch so the op stays queued.
+              if (childServerId == null) throw new Error('child not synced');
+              await updateMeasurementOnServer(conn, op.payload, childServerId);
+            } else if (op.op === 'update' && op.entity === 'entry') {
+              const childServerId = childServerIdFor(s.children, op.payload.childId);
+              if (childServerId == null) throw new Error('child not synced');
+              await updateEntryOnServer(conn, op.payload, childServerId);
+            } else if (op.op === 'update' && op.entity === 'treatment') {
+              const childServerId = childServerIdFor(s.children, op.payload.childId);
+              if (childServerId == null) throw new Error('child not synced');
+              await updateTreatmentOnServer(conn, op.payload, childServerId);
+            } else if (op.op === 'update' && op.entity === 'bathRhythm') {
+              // The server id is resolved HERE, not frozen at enqueue time: the child may
+              // have been pushed in the meantime.
+              const childServerId = childServerIdFor(s.children, op.childId);
+              if (childServerId == null) throw new Error('child not synced');
+              await setChildBathRhythmOnServer(conn, childServerId, op.rhythm, Date.now());
+            } else if (op.op === 'delete' && op.entity === 'treatment') await deleteTreatmentFromServer(conn, op.serverId);
+            else if (op.op === 'delete' && op.entity === 'measurement') await deleteMeasurementFromServer(conn, op.kind, op.serverId);
+            else if (op.op === 'delete' && op.entity === 'entry') await deleteEntryFromServer(conn, op.entryType, op.serverId);
+            else if (op.op === 'update' && op.entity === 'timer') {
+              await updateTimerOnServer(conn, op.payload);
+            } else if (op.op === 'delete' && op.entity === 'timer') {
+              await deleteTimerFromServer(conn, op.serverId);
+            }
+          } catch (e) {
+            if (e instanceof ApiError && (e.status === 401 || e.status === 403)) {
+              // The token is dead, so every remaining op would fail the same way. The ops
+              // stay on file, and refresh()'s session-expiry handling owns the situation.
+              break;
+            }
+            if (!(e instanceof ApiError && e.status === 404)) {
+              // Retryable: leave the op on the file for the next flush.
+              continue;
+            }
+            // 404: the target is already gone. Terminal for updates and deletes alike, so
+            // remove the op like a success; otherwise it is replayed on every flush.
+            childGone = true;
+          }
+          if (gen !== timerSyncGen) break;
           if (op.op === 'update' && op.entity === 'child') {
-            // Address the child by the slug state holds RIGHT NOW, not the one frozen into
-            // the payload at enqueue time. Two offline renames queue two ops both carrying
-            // the ORIGINAL slug; replaying the first moves the slug, so the second would
-            // 404 forever and the op log would never drain.
-            const live = get().children.find((c) => c.id === op.payload.id);
-            const payload = live?.slug ? { ...op.payload, slug: live.slug } : op.payload;
-            // Reopened from the document directory, which is why it is still there: the
-            // file the picker handed back lived in Android's evictable cache.
-            const { change, consumed } = await pendingPhotoChange(op.payload.id);
-            consumedPhoto = consumed;
-            const res = await updateChildOnServer(conn, payload, change);
-            // A replayed rename moves the slug server-side, and the child endpoints are
-            // keyed by it, so re-stamp it here or the next delete 404s and the child
-            // comes back.
-            const slug = res?.slug;
-            if (slug || change.kind !== 'none') {
-              set((st) => ({
-                children: st.children.map((c) => {
-                  if (c.id !== op.payload.id) return c;
-                  const next = slug ? { ...c, slug } : c;
-                  if (change.kind === 'none') return next;
-                  // On a remove, `null` IS the answer; on a set it means the server
-                  // stored nothing, and taking it would discard the only copy left.
-                  const picture = change.kind === 'remove' ? (res?.picture ?? null) : (res?.picture ?? c.picture);
-                  return { ...next, picture };
-                }),
-              }));
-            }
-            // Gender lives in its own `gender`-tagged note, so replay it as a second
-            // write, AFTER the slug re-stamp and deliberately NOT caught: a failure
-            // re-queues the whole op, and the child PATCH is idempotent.
-            if (payload.serverId != null) {
-              await setChildGenderOnServer(conn, payload.serverId, payload.gender, Date.now());
-            }
-          } else if (op.op === 'update' && op.entity === 'measurement') {
-            const childServerId = childServerIdFor(s.children, op.payload.childId);
-            // Child not on the server: fall through to the catch so the op stays queued.
-            if (childServerId == null) throw new Error('child not synced');
-            await updateMeasurementOnServer(conn, op.payload, childServerId);
-          } else if (op.op === 'update' && op.entity === 'entry') {
-            const childServerId = childServerIdFor(s.children, op.payload.childId);
-            if (childServerId == null) throw new Error('child not synced');
-            await updateEntryOnServer(conn, op.payload, childServerId);
-          } else if (op.op === 'update' && op.entity === 'treatment') {
-            const childServerId = childServerIdFor(s.children, op.payload.childId);
-            if (childServerId == null) throw new Error('child not synced');
-            await updateTreatmentOnServer(conn, op.payload, childServerId);
-          } else if (op.op === 'update' && op.entity === 'bathRhythm') {
-            // The server id is resolved HERE, not frozen at enqueue time: the child may
-            // have been pushed in the meantime.
-            const childServerId = childServerIdFor(s.children, op.childId);
-            if (childServerId == null) throw new Error('child not synced');
-            await setChildBathRhythmOnServer(conn, childServerId, op.rhythm, Date.now());
-          } else if (op.op === 'delete' && op.entity === 'treatment') await deleteTreatmentFromServer(conn, op.serverId);
-          else if (op.op === 'delete' && op.entity === 'measurement') await deleteMeasurementFromServer(conn, op.kind, op.serverId);
-          else if (op.op === 'delete' && op.entity === 'entry') await deleteEntryFromServer(conn, op.entryType, op.serverId);
-          else if (op.op === 'update' && op.entity === 'timer') await updateTimerOnServer(conn, op.payload);
-          else if (op.op === 'delete' && op.entity === 'timer') await deleteTimerFromServer(conn, op.serverId);
-        } catch (e) {
-          if (e instanceof ApiError && (e.status === 401 || e.status === 403)) {
-            // The token is dead, so every remaining op would fail the same way. The ops
-            // stay on file, and refresh()'s session-expiry handling owns the situation.
-            break;
+            if (childGone) await settlePendingPhoto(op.payload.id);
+            else if (consumedPhoto) await settlePendingPhoto(op.payload.id, consumedPhoto);
           }
-          if (!(e instanceof ApiError && e.status === 404)) {
-            // Retryable: leave the op on the file for the next flush.
-            continue;
+          // Drop the op one at a time, by value. Saving a survivors list at the end of the
+          // run is last-write-wins: it clobbers ops `addPendingOp` recorded mid-run and,
+          // when two runs race, resurrects ones the other already replayed.
+          await removePendingOp(op);
+        } finally {
+          if (gen === timerSyncGen) {
+            if (trackedTimerDeleteId != null) decInFlight(timerDeletesInFlight, trackedTimerDeleteId);
+            if (trackedTimerEditId != null) decInFlight(timerEditsInFlight, trackedTimerEditId);
           }
-          // 404: the target is already gone. Terminal for updates and deletes alike, so
-          // remove the op like a success; otherwise it is replayed on every flush.
-          childGone = true;
         }
-        if (op.op === 'update' && op.entity === 'child') {
-          if (childGone) await settlePendingPhoto(op.payload.id);
-          else if (consumedPhoto) await settlePendingPhoto(op.payload.id, consumedPhoto);
-        }
-        // Drop the op one at a time, by value. Saving a survivors list at the end of the
-        // run is last-write-wins: it clobbers ops `addPendingOp` recorded mid-run and,
-        // when two runs race, resurrects ones the other already replayed.
-        await removePendingOp(op);
       }
     })();
     flushPendingOpsInFlight = run;
     try {
       await run;
     } finally {
-      flushPendingOpsInFlight = null;
+      if (flushPendingOpsInFlight === run) flushPendingOpsInFlight = null;
     }
   },
   seedServerBathRhythms: async (fromServer) => {
@@ -2358,6 +2611,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       const s = get();
       const conn = s.connection;
       if (!conn || conn.mode !== 'server' || s.offline) return;
+      const gen = timerSyncGen;
       // Only the held-back subset of entries, those logged against an expecting child,
       // which `commitWrite` keeps off the write queue, so pushing them here cannot race
       // `flushQueue` into double-posting. Every OTHER entry flows through flushQueue.
@@ -2419,17 +2673,20 @@ export const useAppStore = create<AppStore>((set, get) => ({
         }
       }
       // Read the CURRENT state so a child stamped just above is visible.
-      const st2 = get();
-      for (const timer of st2.timers) {
-        if (timer.serverId != null) continue;
+      const timerIds = get()
+        .timers.filter((t) => t.serverId == null)
+        .map((t) => t.id);
+      for (const timerId of timerIds) {
+        if (gen !== timerSyncGen) break;
+        if (timerCreatesInFlight.has(timerId)) continue;
+        const st2 = get();
+        const timer = st2.timers.find((t) => t.id === timerId);
+        if (!timer || timer.serverId != null) continue;
         // Owner only: an unattributable timer is skipped rather than created under the
         // selected child.
         const child = st2.children.find((c) => c.id === timer.childId);
         if (!child || child.serverId == null) continue;
-        const serverId = await pushTimerToServer(conn, timer, child.serverId).catch(() => undefined);
-        if (serverId != null) {
-          set((s3) => ({ timers: s3.timers.map((t) => (t.id === timer.id ? { ...t, serverId } : t)) }));
-        }
+        await pushLocalTimer(get, set, conn, timer, child.serverId).catch(() => undefined);
       }
     } finally {
       flushUnsyncedInFlight = false;
@@ -3824,11 +4081,16 @@ export const useAppStore = create<AppStore>((set, get) => ({
     const s = get();
     // Pre-selects the first save-as option still on Home; feeding when none of them is.
     const saveAs = TIMER_SAVE_OPTIONS.find((a) => !s.hiddenActivities.includes(a)) ?? 'feeding';
+    const now = Date.now();
+    let id = 't' + now;
+    for (let i = 1; s.timers.some((t) => t.id === id); i += 1) {
+      id = `t${now}-${i}`;
+    }
     const timer: Timer = {
-      id: 't' + Date.now(),
+      id,
       activity: saveAs,
       name: ACTIVITY_LABEL[saveAs],
-      start: Date.now(),
+      start: now,
       saveAs,
       childId: s.selectedChildId,
     };
@@ -3917,9 +4179,18 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 }));
 
-// Persist running timers so they survive the app being closed.
+// Persist running timers so they survive the app being closed. Call `saveTimers`
+// synchronously (callers/tests observe it immediately) while tracking the latest write
+// promise so `refresh()` can wait for it before reading disk.
 useAppStore.subscribe((state, prev) => {
-  if (state.timers !== prev.timers) void saveTimers(state.timers);
+  if (state.timers !== prev.timers) {
+    const p = Promise.resolve(saveTimers(state.timers))
+      .catch(() => {})
+      .finally(() => {
+        if (timerSavePending === p) timerSavePending = null;
+      });
+    timerSavePending = p;
+  }
 });
 
 // Persistence ONLY: the server mirror is the treatment actions' job. Deliberately
