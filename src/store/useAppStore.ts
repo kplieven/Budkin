@@ -8,7 +8,7 @@ import {
   ACTIVITY_LABEL,
   allowsMultipleChildren,
   DEFAULT_DURATION_MIN,
-  feedAmountIsVolume,
+  feedAmountKind,
   sanitizeHiddenActivities,
   TIMER_SAVE_OPTIONS,
   visibleActivities,
@@ -94,7 +94,7 @@ import { loadTimers, saveTimers } from '@/data/timers';
 import { loadBathRhythms, saveBathRhythms } from '@/data/bathRhythm';
 import { anchorChildId, isEligibleTarget, sheetTargetIds, targetChildrenLabel } from '@/lib/logTargets';
 import { MILESTONE_BY_KEY } from '@/lib/milestones';
-import { DEFAULT_PUMP_AMOUNT, DEFAULT_TEMPERATURE, stepTemperature, stepVolume, type UnitSystem } from '@/lib/units';
+import { DEFAULT_PUMP_AMOUNT, DEFAULT_TEMPERATURE, stepAmount, stepTemperature, type UnitSystem } from '@/lib/units';
 import type { WashKind } from '@/lib/wash';
 import {
   activeTreatmentsForChildToday,
@@ -420,8 +420,8 @@ interface AppActions {
   logMedicationFromTreatment: (treatmentId: string) => void;
   expandMedicationLog: () => void;
   setTE: (patch: Partial<TimeEntryState>) => void;
-  /** One press of the amount stepper: +1 or -1 step in the user's units (10 ml
-   *  metric, 0.5 fl oz imperial). */
+  /** One press of the amount stepper: +1 or -1 step in the user's units (10 ml / 10 g
+   *  metric, 0.5 fl oz / 0.5 oz imperial). */
   adjustAmount: (dir: 1 | -1) => void;
   /** One press of the temperature stepper: +1 or -1 tenth of a degree, in the user's
    *  units. A sheet with no reading yet starts from the default. */
@@ -1184,8 +1184,9 @@ function reseedTargetScopedDraft(s: AppStore, ids: string[]): TimeEntryState | n
       return null;
     }
     // The same stale-amount hazard `setTE` guards, reached by another door: an intake
-    // of 3 is not 3 ml, so drop it rather than save the wrong kind of number.
-    if (feedAmountIsVolume(s.te.feedType, s.te.method) !== feedAmountIsVolume(next.feedType, next.method)) {
+    // level, a liquid volume, and a solid mass are not interchangeable numbers, so drop
+    // `amount` whenever the re-seed crosses between any of the three.
+    if (feedAmountKind(s.te.feedType, s.te.method) !== feedAmountKind(next.feedType, next.method)) {
       next.amount = undefined;
     }
     return next;
@@ -3383,14 +3384,15 @@ export const useAppStore = create<AppStore>((set, get) => ({
   setTE: (patch) =>
     set((s) => {
       const next = { ...s.te, ...patch };
-      // A feeding's `amount` means millilitres on one side of `feedAmountIsVolume` and
-      // an intake level on the other, and changing feed type or method can move the
-      // draft across that line. An intake of 3 is not 3 ml, so clear it.
+      // A feeding's `amount` means an intake level, a liquid volume, or a solid mass
+      // depending on `feedAmountKind`, and changing feed type or method can move the
+      // draft across any of those boundaries. Neither 3 ("A lot") nor 90 ml means the
+      // same thing on the other side, so clear it.
       if (
         s.sheet?.type === 'feeding' &&
         ('feedType' in patch || 'method' in patch) &&
         !('amount' in patch) &&
-        feedAmountIsVolume(s.te.feedType, s.te.method) !== feedAmountIsVolume(next.feedType, next.method)
+        feedAmountKind(s.te.feedType, s.te.method) !== feedAmountKind(next.feedType, next.method)
       ) {
         next.amount = undefined;
       }
@@ -3407,7 +3409,13 @@ export const useAppStore = create<AppStore>((set, get) => ({
       return { te: next };
     }),
   adjustAmount: (dir) =>
-    set((s) => ({ te: { ...s.te, amount: stepVolume(s.te.amount ?? 0, dir, s.unitSystem) } })),
+    set((s) => {
+      const kind =
+        s.sheet?.type === 'feeding' && feedAmountKind(s.te.feedType, s.te.method) === 'solid'
+          ? 'solid'
+          : 'volume';
+      return { te: { ...s.te, amount: stepAmount(s.te.amount ?? 0, dir, kind, s.unitSystem) } };
+    }),
   adjustTemperature: (dir) =>
     set((s) => ({
       te: {

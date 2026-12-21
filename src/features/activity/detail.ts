@@ -1,6 +1,6 @@
-import { feedAmountIsVolume, intakeLevelLabel } from '@/lib/activities';
+import { feedAmountKind, intakeLevelLabel } from '@/lib/activities';
 import { fmtDur } from '@/lib/format';
-import { fmtValue, unitLabel } from '@/lib/units';
+import { fmtValue, unitLabel, type AmountKind } from '@/lib/units';
 import { useAppStore } from '@/store/useAppStore';
 import { type Timer } from '@/types/models';
 import { isTimer, type TimelineItem } from './groupByDay';
@@ -20,11 +20,11 @@ const FEED_METHOD_LABEL: Record<string, string> = {
   self: 'self fed',
 };
 
-/** A feeding volume as stored, labeled in the user's units. Only ever called for
- *  amounts that really are volumes: see `feedAmountIsVolume`. */
-function fmtAmount(amount: number): string {
+/** A feeding or pumping amount as stored, labeled in the user's units. Only ever called
+ *  for measured amounts (liquid volume or solid food mass): see `feedAmountKind`. */
+function fmtAmount(amount: number, kind: AmountKind = 'volume'): string {
   const system = useAppStore.getState().unitSystem;
-  return `${fmtValue(amount)} ${unitLabel('volume', system)}`;
+  return `${fmtValue(amount)} ${unitLabel(kind, system)}`;
 }
 
 /**
@@ -39,10 +39,12 @@ function timerDetail(tm: Timer): string {
     case 'feeding':
       if (tm.feedType) parts.push(FEED_TYPE_LABEL[tm.feedType] ?? '');
       if (tm.method) parts.push(FEED_METHOD_LABEL[tm.method] ?? '');
-      // Same dual-purpose `amount` as a feeding entry: millilitres from a bottle, a
+      // Same three-way `amount` as a feeding entry: liquid volume, solid mass, or a
       // dimensionless intake level at the breast.
-      if (tm.amount)
-        parts.push(feedAmountIsVolume(tm.feedType, tm.method) ? fmtAmount(tm.amount) : intakeLevelLabel(tm.amount));
+      if (tm.amount) {
+        const kind = feedAmountKind(tm.feedType, tm.method);
+        parts.push(kind === 'level' ? intakeLevelLabel(tm.amount) : fmtAmount(tm.amount, kind));
+      }
       break;
     case 'sleep':
       if (tm.nap != null) parts.push(tm.nap ? 'Nap' : 'Night');
@@ -68,19 +70,21 @@ export function detailFor(item: TimelineItem): string {
   if (isTimer(item)) return timerDetail(item);
   const e = item;
   switch (e.type) {
-    case 'feeding':
+    case 'feeding': {
+      const kind = feedAmountKind(e.feedType, e.method);
       return [
         FEED_TYPE_LABEL[e.feedType] ?? '',
         FEED_METHOD_LABEL[e.method] ?? '',
-        // A breast feed's `amount` is a dimensionless intake level, not millilitres,
+        // A breast feed's `amount` is a dimensionless intake level, not a volume or mass,
         // so it is shown as its word ("A little"). Formatting it as a measurement
-        // would attach a false unit (a level 2 would read as "0.1 fl oz").
-        e.amount ? (feedAmountIsVolume(e.feedType, e.method) ? fmtAmount(e.amount) : intakeLevelLabel(e.amount)) : '',
+        // would attach a false unit (a level 2 would read as "2 fl oz").
+        e.amount ? (kind === 'level' ? intakeLevelLabel(e.amount) : fmtAmount(e.amount, kind)) : '',
         e.end ? fmtDur((e.end - e.start) / 60000) : '',
         e.notes ?? '',
       ]
         .filter(Boolean)
         .join(' · ');
+    }
     case 'sleep':
       return (
         (e.nap ? 'Nap' : 'Night') +

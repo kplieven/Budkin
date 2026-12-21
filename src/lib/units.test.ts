@@ -1,14 +1,17 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  AMOUNT_STEP,
   DEFAULT_PUMP_AMOUNT,
   DEFAULT_TEMPERATURE,
+  fmtStepperValue,
   fmtValue,
   fromMetric,
   resolveInput,
+  stepAmount,
   stepTemperature,
-  stepVolume,
   unitLabel,
+  type AmountKind,
   type UnitSystem,
 } from '@/lib/units';
 import type { MeasurementKind } from '@/types/models';
@@ -20,6 +23,7 @@ describe('unitLabel', () => {
     expect(unitLabel('head', 'metric')).toBe('cm');
     expect(unitLabel('temperature', 'metric')).toBe('°C');
     expect(unitLabel('volume', 'metric')).toBe('ml');
+    expect(unitLabel('solid', 'metric')).toBe('g');
     expect(unitLabel('bmi', 'metric')).toBe('');
   });
 
@@ -29,6 +33,7 @@ describe('unitLabel', () => {
     expect(unitLabel('head', 'imperial')).toBe('in');
     expect(unitLabel('temperature', 'imperial')).toBe('°F');
     expect(unitLabel('volume', 'imperial')).toBe('fl oz');
+    expect(unitLabel('solid', 'imperial')).toBe('oz');
     expect(unitLabel('bmi', 'imperial')).toBe('');
   });
 });
@@ -96,48 +101,83 @@ describe('resolveInput (no rounded-display drift on a no-op edit)', () => {
   });
 });
 
-describe('stepVolume (stepper presses on the stored number)', () => {
-  it('metric steps by whole 10 ml', () => {
-    expect(stepVolume(90, 1, 'metric')).toBe(100);
-    expect(stepVolume(90, -1, 'metric')).toBe(80);
-    expect(stepVolume(0, 1, 'metric')).toBe(10);
+describe('stepAmount (stepper presses on the stored number)', () => {
+  it('uses 10 metric / 0.5 imperial for both volume and solid', () => {
+    expect(AMOUNT_STEP).toEqual({
+      volume: { metric: 10, imperial: 0.5 },
+      solid: { metric: 10, imperial: 0.5 },
+    });
   });
 
-  it('imperial steps by half a fluid ounce, on the number itself', () => {
-    expect(stepVolume(3, 1, 'imperial')).toBe(3.5);
-    expect(stepVolume(3, -1, 'imperial')).toBe(2.5);
-    expect(stepVolume(4, 1, 'imperial')).toBe(4.5);
+  it.each(['volume', 'solid'] as AmountKind[])('%s: metric steps by whole 10', (kind) => {
+    expect(stepAmount(90, 1, kind, 'metric')).toBe(100);
+    expect(stepAmount(90, -1, kind, 'metric')).toBe(80);
+    expect(stepAmount(0, 1, kind, 'metric')).toBe(10);
+  });
+
+  it.each(['volume', 'solid'] as AmountKind[])('%s: imperial steps by 0.5 on the number itself', (kind) => {
+    expect(stepAmount(3, 1, kind, 'imperial')).toBe(3.5);
+    expect(stepAmount(3, -1, kind, 'imperial')).toBe(2.5);
+    expect(stepAmount(4, 1, kind, 'imperial')).toBe(4.5);
   });
 
   it('clamps at zero instead of going negative', () => {
-    expect(stepVolume(0, -1, 'metric')).toBe(0);
-    expect(stepVolume(5, -1, 'metric')).toBe(0);
-    expect(stepVolume(0.25, -1, 'imperial')).toBe(0);
+    expect(stepAmount(0, -1, 'volume', 'metric')).toBe(0);
+    expect(stepAmount(5, -1, 'solid', 'metric')).toBe(0);
+    expect(stepAmount(0.25, -1, 'volume', 'imperial')).toBe(0);
+    expect(stepAmount(0.25, -1, 'solid', 'imperial')).toBe(0);
   });
 
   it('snaps an off-grid amount onto the grid, always moving in the pressed direction', () => {
-    // A typed 137 ml or 3.25 fl oz moves to the next mark rather than by a raw step.
-    expect(stepVolume(137, 1, 'metric')).toBe(140);
-    expect(stepVolume(137, -1, 'metric')).toBe(130);
-    expect(stepVolume(3.25, 1, 'imperial')).toBe(3.5);
-    expect(stepVolume(3.25, -1, 'imperial')).toBe(3);
+    // A typed 137 ml, 45 g, 3.25 fl oz, or 2.25 oz moves to the next mark rather than by a raw step.
+    expect(stepAmount(137, 1, 'volume', 'metric')).toBe(140);
+    expect(stepAmount(137, -1, 'volume', 'metric')).toBe(130);
+    expect(stepAmount(45, 1, 'solid', 'metric')).toBe(50);
+    expect(stepAmount(45, -1, 'solid', 'metric')).toBe(40);
+    expect(stepAmount(3.25, 1, 'volume', 'imperial')).toBe(3.5);
+    expect(stepAmount(3.25, -1, 'volume', 'imperial')).toBe(3);
+    expect(stepAmount(2.25, 1, 'solid', 'imperial')).toBe(2.5);
+    expect(stepAmount(2.25, -1, 'solid', 'imperial')).toBe(2);
   });
 
   it('a value a hair off a mark still moves a whole step', () => {
-    expect(stepVolume(3.5000000000000004, 1, 'imperial')).toBe(4);
-    expect(stepVolume(3.4999999999999996, -1, 'imperial')).toBe(3);
+    expect(stepAmount(3.5000000000000004, 1, 'volume', 'imperial')).toBe(4);
+    expect(stepAmount(3.4999999999999996, -1, 'solid', 'imperial')).toBe(3);
   });
 
   it('repeated imperial presses stay on clean halves', () => {
-    let oz = 0;
-    for (let i = 1; i <= 20; i++) {
-      oz = stepVolume(oz, 1, 'imperial');
-      expect(oz).toBe(i * 0.5);
+    for (const kind of ['volume', 'solid'] as AmountKind[]) {
+      let oz = 0;
+      for (let i = 1; i <= 20; i++) {
+        oz = stepAmount(oz, 1, kind, 'imperial');
+        expect(oz).toBe(i * 0.5);
+      }
+      for (let i = 19; i >= 0; i--) {
+        oz = stepAmount(oz, -1, kind, 'imperial');
+        expect(oz).toBe(i * 0.5);
+      }
     }
-    for (let i = 19; i >= 0; i--) {
-      oz = stepVolume(oz, -1, 'imperial');
-      expect(oz).toBe(i * 0.5);
-    }
+  });
+});
+
+describe('fmtStepperValue (stepper readout decimal formatting)', () => {
+  it.each(['volume', 'solid'] as AmountKind[])('%s metric: whole numbers stay whole, typed decimals show as typed', (kind) => {
+    expect(fmtStepperValue(0, kind, 'metric')).toBe('0');
+    expect(fmtStepperValue(60, kind, 'metric')).toBe('60');
+    expect(fmtStepperValue(45.5, kind, 'metric')).toBe('45.5');
+  });
+
+  it.each(['volume', 'solid'] as AmountKind[])('%s imperial: holds one decimal on the fractional grid, shows finer typed values in full', (kind) => {
+    expect(fmtStepperValue(0, kind, 'imperial')).toBe('0.0');
+    expect(fmtStepperValue(3, kind, 'imperial')).toBe('3.0');
+    expect(fmtStepperValue(3.5, kind, 'imperial')).toBe('3.5');
+    expect(fmtStepperValue(3.25, kind, 'imperial')).toBe('3.25');
+  });
+
+  it.each(['metric', 'imperial'] as UnitSystem[])('temperature %s: keeps its tenth, shows finer typed values in full', (system) => {
+    expect(fmtStepperValue(37, 'temperature', system)).toBe('37.0');
+    expect(fmtStepperValue(98.6, 'temperature', system)).toBe('98.6');
+    expect(fmtStepperValue(37.45, 'temperature', system)).toBe('37.45');
   });
 });
 

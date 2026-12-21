@@ -833,6 +833,39 @@ describe('breastfeeding intake level <-> tag transport', () => {
     expect((await client().listFeedings('c1'))[0].amount).toBe(90);
   });
 
+  it('sends and reads solid food amounts directly on Feeding.amount without intake tags or bucketing', async () => {
+    const solidEntry = (amount: number | null, tags: string[] = []): Entry => ({
+      id: 'f-solid',
+      childId: 'c1',
+      type: 'feeding',
+      start: TIME,
+      end: TIME,
+      feedType: 'solid',
+      method: 'parent',
+      amount,
+      tags,
+    });
+
+    const create = stubFetch({ id: 77 });
+    await client().createEntry(solidEntry(60, ['intake:some', 'dinner']), 1);
+    expect(create[0].body.type).toBe('solid food');
+    expect(create[0].body.method).toBe('parent fed');
+    expect(create[0].body.amount).toBe(60);
+    expect(create[0].body.tags).toEqual(['dinner']);
+
+    // Echo through listFeedings keeps 60 (and fractional imperial values like 2.5) intact.
+    stubFetch(page({ id: 77, ...create[0].body }));
+    const back = (await client().listFeedings('c1'))[0];
+    expect(back.feedType).toBe('solid');
+    expect(back.amount).toBe(60);
+
+    stubFetch(page({ id: 78, start: ISO, end: ISO, type: 'solid food', method: 'self fed', amount: 2.5, notes: '', tags: [] }));
+    expect((await client().listFeedings('c1'))[0].amount).toBe(2.5);
+
+    stubFetch(page({ id: 79, start: ISO, end: ISO, type: 'solid food', method: 'self fed', amount: null, notes: '', tags: [] }));
+    expect((await client().listFeedings('c1'))[0].amount).toBeNull();
+  });
+
   it('hides the level tags from the tag picker', () => {
     for (const t of ['intake:little', 'intake:some', 'intake:lot']) expect(isHiddenTag(t)).toBe(true);
   });

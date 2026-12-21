@@ -5,7 +5,7 @@ import {
   DIAPER_LEVELS,
   INTAKE_LEVELS,
   allowsMultipleChildren,
-  feedAmountIsVolume,
+  feedAmountKind,
   intakeLevelLabel,
   sanitizeHiddenActivities,
   visibleActivities,
@@ -14,16 +14,25 @@ import {
 } from '@/lib/activities';
 import type { ActivityType } from '@/types/models';
 
-describe('feedAmountIsVolume partitions the dual-purpose amount', () => {
-  it('is a volume for anything but a feed taken at the breast', () => {
-    expect(feedAmountIsVolume('formula', 'bottle')).toBe(true);
-    expect(feedAmountIsVolume('fortified', 'bottle')).toBe(true);
-    expect(feedAmountIsVolume('solid', 'parent')).toBe(true);
-    expect(feedAmountIsVolume('breast', 'bottle')).toBe(true); // expressed milk
+describe('feedAmountKind partitions feeding amounts into level, volume, and solid', () => {
+  it('is solid whenever feedType is solid, regardless of method', () => {
+    for (const m of ['parent', 'self', 'bottle', 'left', undefined] as const) {
+      expect(feedAmountKind('solid', m)).toBe('solid');
+    }
   });
 
-  it('is a level at the breast', () => {
-    for (const m of ['left', 'right', 'both'] as const) expect(feedAmountIsVolume('breast', m)).toBe(false);
+  it('is volume for liquid bottle/formula/fortified feeds and undefined fallback', () => {
+    expect(feedAmountKind('formula', 'bottle')).toBe('volume');
+    expect(feedAmountKind('fortified', 'bottle')).toBe('volume');
+    expect(feedAmountKind('breast', 'bottle')).toBe('volume'); // expressed milk
+    expect(feedAmountKind(undefined, undefined)).toBe('volume');
+    expect(feedAmountKind(undefined, 'left')).toBe('volume');
+  });
+
+  it('is level for a breast feed not given by bottle', () => {
+    for (const m of ['left', 'right', 'both', 'parent', 'self', undefined] as const) {
+      expect(feedAmountKind('breast', m)).toBe('level');
+    }
   });
 });
 
