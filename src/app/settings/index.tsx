@@ -17,6 +17,7 @@ import { entryCountLabel } from '@/features/queue/queueView';
 import { treatmentDosageLabel, treatmentScheduleLabel } from '@/features/treatments/treatmentLabels';
 import { ALL_ACTIVITIES, visibleActivities } from '@/lib/activities';
 import { versionLabel } from '@/lib/appVersion';
+import { AUTO_REFRESH_INTERVAL_MAX_SEC, AUTO_REFRESH_INTERVAL_MIN_SEC } from '@/lib/autoRefresh';
 import { backOr } from '@/lib/nav';
 import { DesktopPage } from '@/shell/DesktopPage';
 import { useDesktopShell } from '@/shell/useDesktopShell';
@@ -258,6 +259,10 @@ export default function Settings() {
   const rhythmOriginHour = useAppStore((s) => s.rhythmOriginHour);
   const setRhythmOriginHour = useAppStore((s) => s.setRhythmOriginHour);
   const toggleOffline = useAppStore((s) => s.toggleOffline);
+  const autoRefreshEnabled = useAppStore((s) => s.autoRefreshEnabled);
+  const autoRefreshIntervalSec = useAppStore((s) => s.autoRefreshIntervalSec);
+  const setAutoRefreshEnabled = useAppStore((s) => s.setAutoRefreshEnabled);
+  const setAutoRefreshInterval = useAppStore((s) => s.setAutoRefreshInterval);
   const disconnect = useAppStore((s) => s.disconnect);
   const profile = useAppStore((s) => s.profile);
   const loadProfile = useAppStore((s) => s.loadProfile);
@@ -738,6 +743,53 @@ export default function Settings() {
             </View>
             <Icon name="chevron-right" color={t.faint} size={18} />
           </Tappable>
+        )}
+        {/* Server mode only: a periodic pull is meaningless without a server. */}
+        {selectServerMode({ connection }) && (
+          <>
+            <Tappable
+              onPress={() => setAutoRefreshEnabled(!autoRefreshEnabled)}
+              accessibilityRole="switch"
+              accessibilityLabel="Auto-refresh"
+              accessibilityState={{ checked: autoRefreshEnabled }}
+              style={(s) => [
+                row,
+                { borderBottomWidth: 1, borderBottomColor: t.line, cursor: 'pointer' },
+                isHovered(s) && { backgroundColor: t.elevated },
+              ]}
+            >
+              <View style={{ flex: 1 }}>
+                <Txt unselectable weight={600} size={16}>
+                  Auto-refresh
+                </Txt>
+                <Txt unselectable weight={500} size={12.5} color={t.dim} style={{ marginTop: 2 }}>
+                  {autoRefreshEnabled
+                    ? `Pulls changes made on other devices every ${autoRefreshIntervalSec} s`
+                    : 'Off. Changes from other devices appear when the app regains focus or on a manual refresh'}
+                </Txt>
+              </View>
+              <Toggle on={autoRefreshEnabled} />
+            </Tappable>
+            {autoRefreshEnabled && (
+              <View
+                style={[
+                  row,
+                  { flexDirection: 'column', alignItems: 'stretch', gap: 11, borderBottomWidth: 1, borderBottomColor: t.line },
+                ]}
+              >
+                <CountField
+                  label="Interval (seconds)"
+                  value={autoRefreshIntervalSec}
+                  min={AUTO_REFRESH_INTERVAL_MIN_SEC}
+                  max={AUTO_REFRESH_INTERVAL_MAX_SEC}
+                  onCommit={(n) => setAutoRefreshInterval(n)}
+                />
+                <Txt weight={500} size={12} color={t.faint}>
+                  How often the app checks the server. Lower values sync sooner but ask more of the server.
+                </Txt>
+              </View>
+            )}
+          </>
         )}
         {connection?.mode === 'local' && (
           <Tappable

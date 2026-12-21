@@ -29,6 +29,7 @@ import { initTimerNotificationSync } from '@/notifications/sync';
 import { initScheduledReminderSync, reconcileNow } from '@/notifications/scheduleSync';
 import { initBackgroundSync } from '@/notifications/backgroundSync';
 import { initWidgetSync } from '@/widgets/sync';
+import { useAutoRefresh } from '@/app/useAutoRefresh';
 
 SplashScreen.preventAutoHideAsync();
 
@@ -86,6 +87,10 @@ export default function RootLayout() {
     const id = setInterval(() => tick(Date.now()), 1000);
     return () => clearInterval(id);
   }, [tick]);
+
+  // Opt-in periodic server pull (Settings > Server > Auto-refresh), for screens
+  // left open where the AppState 'active' refresh above never fires.
+  useAutoRefresh();
 
   if ((!loaded && !error) || hydrating) return null;
   return <RootLayoutNav />;
