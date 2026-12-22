@@ -23,7 +23,7 @@
     "production": {
       "autoIncrement": true,
       "env": {
-        "BUDKIN_VERSION": "1.5.5"
+        "BUDKIN_VERSION": "1.5.6"
       },
       "buildArtifactPaths": ["android/app/build/outputs/mapping/release/mapping.txt"]
     }
