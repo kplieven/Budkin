@@ -13,8 +13,8 @@
  */
 
 import type { ReactNode } from 'react';
-import { useEffect, useState } from 'react';
-import { Dimensions, Platform, Pressable, View, useWindowDimensions } from 'react-native';
+import { useEffect, useRef, useState } from 'react';
+import { BackHandler, Dimensions, Platform, Pressable, View, useWindowDimensions } from 'react-native';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import Animated, {
   Easing,
@@ -137,6 +137,22 @@ export function BottomSheet({
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
   }, [dialog, onClose]);
+
+  // This is a plain View, not a Modal, so an unhandled Android back reaches the navigator.
+  // Listeners run newest first. `onClose` goes through a ref so a caller's inline arrow
+  // cannot re-subscribe on every render and jump ahead of a sheet opened on top.
+  const onCloseRef = useRef(onClose);
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  });
+  useEffect(() => {
+    if (Platform.OS !== 'android') return;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      onCloseRef.current();
+      return true;
+    });
+    return () => sub.remove();
+  }, []);
 
   // On the JS thread, to avoid worklet/runOnJS naming differences and call onClose
   // directly. A grabber drag does not need per-frame UI-thread precision.

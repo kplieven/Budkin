@@ -1,3 +1,4 @@
+import { useFocusEffect } from 'expo-router';
 import { useCallback, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, Platform, RefreshControl, SectionList, View, type NativeScrollEvent, type NativeSyntheticEvent } from 'react-native';
 import Animated from 'react-native-reanimated';
@@ -105,6 +106,8 @@ export default function History() {
   // Lives here, not in the chip row, because the two sheets have to be mounted outside
   // the scroll container the chips sit in.
   const [filterSheet, setFilterSheet] = useState<OpenFilterSheet>(null);
+  // Tabs stay mounted, so a sheet left open here would swallow Android back on another tab.
+  useFocusEffect(useCallback(() => () => setFilterSheet(null), []));
   const dayChoices = useMemo(() => dayOptions(filterItems(items, { day: null, types: filter.types }), now), [items, filter.types, now]);
   const activityChoices = useMemo(() => activityOptions(filterItems(items, { day: filter.day, types: [] })), [items, filter.day]);
   const visible = useMemo(() => filterItems(items, filter), [items, filter]);
