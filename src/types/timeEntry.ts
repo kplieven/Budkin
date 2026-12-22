@@ -65,6 +65,9 @@ export interface TimeEntryState {
   methodEdited?: boolean;
   startSideEdited?: boolean;
   amount?: number;
+  /** As `feedTypeEdited`, for the amount. Also set when the amount, blank included, is a running
+   *  timer's own, so an unset flag means a feeding's amount was pre-filled from the previous one. */
+  amountEdited?: boolean;
   wet?: boolean;
   solid?: boolean;
   color?: DiaperColor;

@@ -105,6 +105,7 @@ import {
   entriesForChild,
   isNapStart,
   LAST_FEED_DEFAULT,
+  lastFeedAmount,
   lastFeedForChild,
   legacyBathRhythm,
   NAP_WINDOW_END_DEFAULT,
@@ -1237,6 +1238,16 @@ function ongoingStartMs(
   return Math.min(teStart(te, now) ?? now, now);
 }
 
+/** The amount a feeding records: a measured 0 is a stepper left at the bottom, not a feed of
+ *  nothing, so it counts as no amount. */
+function recordedFeedAmount(
+  feedType: FeedType | undefined,
+  method: FeedMethod | undefined,
+  amount: number | undefined,
+): number | undefined {
+  return amount === 0 && feedAmountKind(feedType, method) !== 'level' ? undefined : amount;
+}
+
 /** Build a running Timer from the log sheet's draft. `notes` and `tags` stay
  *  device-local: `encodeTimerName` deliberately keeps them out of the server timer's
  *  name, which is a cross-device wire format. */
@@ -1261,7 +1272,7 @@ function buildTimerFromDraft(
     timer.feedType = te.feedType;
     timer.method = te.method;
     timer.startSide = te.startSide;
-    timer.amount = te.amount;
+    timer.amount = recordedFeedAmount(te.feedType, te.method, te.amount);
   } else if (type === 'pumping') {
     timer.method = te.method;
     timer.amount = te.amount;
@@ -1307,6 +1318,25 @@ function feedingSeeds(
   };
 }
 
+/** The child's previous amount for this type and method; nobody's history gives nothing. */
+function seedFeedAmount(
+  s: Pick<AppState, 'entries'>,
+  childId: string | undefined,
+  feedType: FeedType | undefined,
+  method: FeedMethod | undefined,
+): number | undefined {
+  return lastFeedAmount(entriesForChild(s.entries, childId), feedAmountKind(feedType, method));
+}
+
+/** What a feeding timer started without a sheet will save, so its card can show it. */
+function feedingTimerDetails(
+  s: Pick<AppState, 'entries' | 'lastFeed' | 'legacyLastFeed'>,
+  childId: string,
+): Pick<Timer, 'feedType' | 'method' | 'startSide' | 'amount'> {
+  const seeds = feedingSeeds(s, childId);
+  return { ...seeds, amount: seedFeedAmount(s, childId, seeds.feedType, seeds.method) };
+}
+
 /** Point the open sheet at `ids`, carrying any child-scoped seed along with it. The one
  *  write path for the target, so no caller can re-aim on different terms. */
 function aimSheetAt(get: Get, set: Set, ids: string[]): void {
@@ -1315,7 +1345,7 @@ function aimSheetAt(get: Get, set: Set, ids: string[]): void {
 }
 
 /** The draft the sheet should hold once re-aimed at `ids`, or null when nothing moves. A
- *  bath's suggested wash and a feeding's type/method/start side are CHILD-scoped, so
+ *  bath's suggested wash and a feeding's type/method/start side/amount are CHILD-scoped, so
  *  re-aiming has to recompute them, or the sheet offers one twin's suggestion as the
  *  other's and SAVES it. Four guards keep the user's own choices: the per-field `*Edited`
  *  flags, an EDIT, a TIMER-EDIT, and a multi-target draft. */
@@ -1337,14 +1367,23 @@ function reseedTargetScopedDraft(s: AppStore, ids: string[]): TimeEntryState | n
     if (!s.te.feedTypeEdited) next.feedType = seeds.feedType;
     if (!s.te.methodEdited) next.method = seeds.method;
     if (!s.te.startSideEdited) next.startSide = seeds.startSide;
-    if (next.feedType === s.te.feedType && next.method === s.te.method && next.startSide === s.te.startSide) {
-      return null;
-    }
     // The same stale-amount hazard `setTE` guards, reached by another door: an intake
-    // level, a liquid volume, and a solid mass are not interchangeable numbers, so drop
-    // `amount` whenever the re-seed crosses between any of the three.
-    if (feedAmountKind(s.te.feedType, s.te.method) !== feedAmountKind(next.feedType, next.method)) {
-      next.amount = undefined;
+    // level, a liquid volume, and a solid mass are not interchangeable numbers, so even a
+    // hand-edited `amount` goes whenever the re-seed crosses between any of the three.
+    if (
+      !s.te.amountEdited ||
+      feedAmountKind(s.te.feedType, s.te.method) !== feedAmountKind(next.feedType, next.method)
+    ) {
+      next.amount = seedFeedAmount(s, childId, next.feedType, next.method);
+      next.amountEdited = undefined;
+    }
+    if (
+      next.feedType === s.te.feedType &&
+      next.method === s.te.method &&
+      next.startSide === s.te.startSide &&
+      next.amount === s.te.amount
+    ) {
+      return null;
     }
     return next;
   }
@@ -3178,6 +3217,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       te.feedType = seeds.feedType;
       te.method = seeds.method;
       te.startSide = seeds.startSide;
+      te.amount = seedFeedAmount(s, seedChildId, te.feedType, te.method);
     }
     if (type === 'pumping') {
       te.amount = DEFAULT_PUMP_AMOUNT[s.unitSystem];
@@ -3331,10 +3371,12 @@ export const useAppStore = create<AppStore>((set, get) => ({
       // so the two routinely disagree.
       const seeds = feedingSeeds(s, tm.childId);
       te.feedType = tm.feedType ?? seeds.feedType;
-      // Without a feed type, `method` is left over from pumping (see `setTimerSaveAs`).
+      // Without a feed type, `method` is left over from pumping: `setTimerSaveAs` once kept it.
       te.method = (tm.feedType && tm.method) ?? seeds.method;
       te.startSide = tm.startSide ?? seeds.startSide;
-      if (tm.amount != null) te.amount = tm.amount;
+      // With a feed type set, a blank amount was left blank on purpose: keep it blank.
+      te.amountEdited = tm.amount != null || tm.feedType != null;
+      te.amount = te.amountEdited ? tm.amount : seedFeedAmount(s, tm.childId, te.feedType, te.method);
     }
     if (type === 'pumping') {
       te.amount = tm.amount ?? DEFAULT_PUMP_AMOUNT[s.unitSystem];
@@ -3649,20 +3691,24 @@ export const useAppStore = create<AppStore>((set, get) => ({
       // A feeding's `amount` means an intake level, a liquid volume, or a solid mass
       // depending on `feedAmountKind`, and changing feed type or method can move the
       // draft across any of those boundaries. Neither 3 ("A lot") nor 90 ml means the
-      // same thing on the other side, so clear it.
+      // same thing on the other side, so take the new kind's own previous amount. Editing a
+      // logged entry clears it instead: that record's amount is not ours to guess.
       if (
         s.sheet?.type === 'feeding' &&
         ('feedType' in patch || 'method' in patch) &&
         !('amount' in patch) &&
         feedAmountKind(s.te.feedType, s.te.method) !== feedAmountKind(next.feedType, next.method)
       ) {
-        next.amount = undefined;
+        // The sheet's first child when several share the draft; none for an unowned timer.
+        next.amount = s.editingId ? undefined : seedFeedAmount(s, s.sheetChildIds[0], next.feedType, next.method);
+        next.amountEdited = undefined;
       }
       // These flags record "the parent chose it", keeping a re-aim from overruling the
       // choice with the new target's child-scoped seeds.
       if ('feedType' in patch) next.feedTypeEdited = true;
       if ('method' in patch) next.methodEdited = true;
       if ('startSide' in patch) next.startSideEdited = true;
+      if ('amount' in patch) next.amountEdited = true;
       if ('agoMin' in patch) next.absTime = undefined; // point: a relative pick drops the edit anchor
       // A manual time pick deselects the "When" anchor, unless the patch IS that pick.
       if (('agoMin' in patch || 'absTime' in patch) && !('pointAnchor' in patch)) {
@@ -3676,7 +3722,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
         s.sheet?.type === 'feeding' && feedAmountKind(s.te.feedType, s.te.method) === 'solid'
           ? 'solid'
           : 'volume';
-      return { te: { ...s.te, amount: stepAmount(s.te.amount ?? 0, dir, kind, s.unitSystem) } };
+      return {
+        te: { ...s.te, amount: stepAmount(s.te.amount ?? 0, dir, kind, s.unitSystem), amountEdited: true },
+      };
     }),
   adjustTemperature: (dir) =>
     set((s) => ({
@@ -3846,7 +3894,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
         end: te.ongoing ? null : teEnd(te, now),
         feedType: te.feedType ?? 'breast',
         method: te.method ?? 'left',
-        amount: te.amount ?? null,
+        amount: (existing ? te.amount : recordedFeedAmount(te.feedType, te.method, te.amount)) ?? null,
         notes: te.notes?.trim() || undefined,
         tags,
       };
@@ -4058,7 +4106,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       patch.feedType = te.feedType;
       patch.method = te.method;
       patch.startSide = te.startSide;
-      patch.amount = te.amount;
+      patch.amount = recordedFeedAmount(te.feedType, te.method, te.amount);
     } else if (tm.saveAs === 'pumping') {
       patch.method = te.method;
       patch.amount = te.amount;
@@ -4098,6 +4146,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       start: now,
       saveAs,
       childId: s.selectedChildId,
+      ...(saveAs === 'feeding' ? feedingTimerDetails(s, s.selectedChildId) : {}),
     };
     set({ timers: [...s.timers, timer] });
     get().showToast('Timer started');
@@ -4133,7 +4182,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
         feedType === 'breast' && method === 'both' && startSide && !savedTags.includes(startSide)
           ? [...savedTags, startSide]
           : savedTags;
-      entry = { ...base, tags, type: 'feeding', start: tm.start, end: resolvedEnd, feedType, method, amount: tm.amount ?? null };
+      entry = { ...base, tags, type: 'feeding', start: tm.start, end: resolvedEnd, feedType, method, amount: recordedFeedAmount(feedType, method, tm.amount) ?? null };
     } else if (saveAs === 'pumping') {
       entry = { ...base, type: 'pumping', start: tm.start, end: resolvedEnd, amount: tm.amount ?? DEFAULT_PUMP_AMOUNT[s.unitSystem], method: tm.method };
     } else if (saveAs === 'tummy') {
@@ -4156,9 +4205,21 @@ export const useAppStore = create<AppStore>((set, get) => ({
     if (tm) mirrorTimerDelete(get, tm);
   },
   setTimerSaveAs: (id, saveAs) => {
-    set((s) => ({
-      timers: s.timers.map((t) => (t.id === id ? { ...t, saveAs, name: ACTIVITY_LABEL[saveAs] } : t)),
-    }));
+    const s = get();
+    const tm = s.timers.find((t) => t.id === id);
+    if (!tm || tm.saveAs === saveAs) return;
+    // These mean something else under another activity (120 ml of formula is not 120 ml
+    // pumped). An unowned timer has no history to seed from: `stopTimer` resolves its child.
+    const details: Partial<Timer> = {
+      feedType: undefined,
+      method: undefined,
+      startSide: undefined,
+      amount: undefined,
+      ...(saveAs === 'feeding' && tm.childId ? feedingTimerDetails(s, tm.childId) : {}),
+    };
+    set({
+      timers: s.timers.map((t) => (t.id === id ? { ...t, ...details, saveAs, name: ACTIVITY_LABEL[saveAs] } : t)),
+    });
     const updated = get().timers.find((t) => t.id === id);
     if (updated) mirrorTimerEdit(get, updated);
   },

@@ -3,6 +3,7 @@
  *  NEVER inside a `useAppStore` selector: that loops zustand v5 forever on web. */
 
 import type { Connection } from '@/data/repository';
+import { feedAmountKind, type FeedAmountKind } from '@/lib/activities';
 import { parseClockInput } from '@/lib/timeParse';
 import { normalizeWash, type WashKind } from '@/lib/wash';
 import type { ActivityType, BathRhythm, Treatment, TreatmentTimeOfDay, Entry, LastFeed, Measurement, Timer } from '@/types/models';
@@ -116,6 +117,18 @@ export function newestFeeding(entries: Entry[]): Extract<Entry, { type: 'feeding
   return entries
     .filter((e): e is Extract<Entry, { type: 'feeding' }> => e.type === 'feeding')
     .sort((a, b) => b.start - a.start)[0];
+}
+
+/** The newest recorded amount of this kind, exactly as stored. An intake level describes one
+ *  feed rather than a habit, so it is never offered. */
+export function lastFeedAmount(entries: Entry[], kind: FeedAmountKind): number | undefined {
+  if (kind === 'level') return undefined;
+  const last = newestFeeding(
+    entries.filter(
+      (e) => e.type === 'feeding' && e.amount != null && e.amount > 0 && feedAmountKind(e.feedType, e.method) === kind,
+    ),
+  );
+  return last?.amount ?? undefined;
 }
 
 /** Suggested breast to start the next feed on: the opposite of last time. */

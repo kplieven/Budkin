@@ -469,6 +469,7 @@ export function LogSheet() {
   // Exact complements by construction: a feeding shows the amount stepper
   // (liquid volume or solid mass) or the intake scale, never both, and never neither.
   const amountKind = feedAmountKind(te.feedType, te.method);
+  const amountPrefilled = !editingId && te.amount != null && !te.amountEdited;
   const showStartSide = type === 'feeding' && te.feedType === 'breast' && te.method === 'both';
   // Who this save is for. `sheetChildIds` is empty only for a sheet nothing
   // seeded, where the old rule (the global selection) still applies.
@@ -671,7 +672,7 @@ export function LogSheet() {
             )}
             {amountKind !== 'level' && (
               <>
-                <FieldLabel>Amount (optional)</FieldLabel>
+                <FieldLabel hint={amountPrefilled ? 'same as last time' : undefined}>Amount (optional)</FieldLabel>
                 <View style={{ marginBottom: 16 }}>
                   <Stepper
                     kind={amountKind}

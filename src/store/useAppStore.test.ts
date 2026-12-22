@@ -48,6 +48,7 @@ import {
 import { enqueueEntries, enqueueEntry } from '@/data/queue';
 import { addPendingOp, clearPendingOps } from '@/data/pendingOps';
 import type { PendingOp } from '@/data/pendingOps';
+import { encodeTimerName, serverTimerToTimer } from '@/data/serverTimers';
 import { clearAdoptTarget, loadAdoptTarget, saveAdoptTarget } from '@/data/adoptTarget';
 import type { Child, Treatment, Entry, FeedMethod, FeedType, Measurement, MilestoneEntry, Profile, PhotoChange, Tag, Timer } from '@/types/models';
 import type { LoadSlice } from '@/data/repository';
@@ -767,6 +768,155 @@ describe('a feeding defaults to the child\'s latest loaded feed', () => {
     expect(picked()).toEqual({ feedType: 'formula', method: 'bottle' });
     s().stopTimer('t1');
     expect(stopped()).toMatchObject({ feedType: 'formula', method: 'bottle' });
+  });
+});
+
+describe('a feeding pre-selects the previous amount', () => {
+  const mira: Child = { id: 'c1', serverId: 501, first: 'Mira', last: 'O', birth: NOW - 200 * 86400000, color: '#fff' };
+  const ivo: Child = { id: 'c2', serverId: 502, first: 'Ivo', last: 'O', birth: NOW - 200 * 86400000, color: '#eee' };
+  const feed = (id: string, childId: string, minAgo: number, feedType: FeedType, method: FeedMethod, amount: number | null): Entry => ({
+    id, childId, type: 'feeding', start: NOW - minAgo * M, end: NOW - minAgo * M + 10 * M, feedType, method, amount, tags: [],
+  });
+  const saved = () => s().entries[0] as Extract<Entry, { type: 'feeding' }>;
+  const draft = () => ({ amount: s().te.amount, edited: !!s().te.amountEdited });
+
+  // Mira: 120 from the bottle, 60 of solids. Ivo: a newer 150 bottle and no solids.
+  beforeEach(() => {
+    useAppStore.setState({
+      connection: { mode: 'local' },
+      children: [mira, ivo],
+      selectedChildId: 'c1',
+      entries: [
+        feed('solid', 'c1', 300, 'solid', 'self', 60),
+        feed('bottle', 'c1', 120, 'formula', 'bottle', 120),
+        feed('sib', 'c2', 30, 'formula', 'bottle', 150),
+      ],
+    });
+  });
+
+  it('openSheet seeds the child\'s own last amount, and a fresh draft forgets an old hand edit', () => {
+    s().openSheet('feeding');
+    s().adjustAmount(1);
+    expect(draft()).toEqual({ amount: 130, edited: true });
+    s().openSheet('feeding');
+    expect(draft()).toEqual({ amount: 120, edited: false });
+    s().save();
+    expect(saved().amount).toBe(120);
+  });
+
+  it('a kind switch seeds the new kind, even over a hand edit; a switch within a kind keeps the amount', () => {
+    s().openSheet('feeding');
+    s().setTE({ feedType: 'solid', method: 'self' });
+    expect(draft()).toEqual({ amount: 60, edited: false });
+    s().setTE({ amount: 75 });
+    s().setTE({ method: 'parent' });
+    expect(draft()).toEqual({ amount: 75, edited: true });
+    s().setTE({ feedType: 'formula', method: 'bottle' });
+    expect(draft()).toEqual({ amount: 120, edited: false });
+    s().setTE({ feedType: 'breast', method: 'left' });
+    expect(s().te.amount).toBeUndefined();
+  });
+
+  it('a re-aim swaps an untouched amount when nothing else differs, and keeps a hand-edited one', () => {
+    s().openSheet('feeding');
+    s().setTE({ feedType: 'formula', method: 'bottle', startSide: 'left' });
+    s().setSheetChildren(['c2']);
+    expect(s().te.amount).toBe(150);
+    s().adjustAmount(-1);
+    s().setSheetChildren(['c1']);
+    expect(s().te.amount).toBe(140);
+  });
+
+  it('logging for both shares the first child\'s amount, across a kind switch too', () => {
+    s().openSheet('feeding');
+    s().toggleSheetChild('c2');
+    expect(s().te.amount).toBe(120);
+    s().setTE({ feedType: 'solid', method: 'self' });
+    expect(s().te.amount).toBe(60);
+  });
+
+  it('editing an entry never pre-fills', () => {
+    useAppStore.setState({ entries: [...s().entries, feed('blank', 'c1', 60, 'formula', 'bottle', null)] });
+    s().openEdit('blank');
+    expect(s().te.amount).toBeUndefined();
+    s().setTE({ feedType: 'solid', method: 'self' });
+    expect(s().te.amount).toBeUndefined();
+  });
+
+  it('a measured 0 is saved as no amount, except on an existing entry', () => {
+    s().openSheet('feeding');
+    s().setTE({ amount: 0 });
+    s().save();
+    expect(saved().amount).toBeNull();
+
+    s().openSheet('feeding');
+    s().setTE({ amount: 0 });
+    s().setOngoing();
+    s().save();
+    expect(s().timers[0].amount).toBeUndefined();
+
+    useAppStore.setState({ timers: [{ ...s().timers[0], amount: 0 }] });
+    s().stopTimer(s().timers[0].id);
+    expect(saved().amount).toBeNull();
+
+    s().openEdit('bottle');
+    s().setTE({ amount: 0 });
+    s().save();
+    expect(s().entries.find((e) => e.id === 'bottle')).toMatchObject({ amount: 0 });
+  });
+
+  it('a timer edit seeds from the timer\'s own child, and an amount cleared there stays cleared', () => {
+    const timer = (id: string, over: Partial<Timer>): Timer => ({
+      id, activity: 'feeding', name: 'Feeding', start: NOW - 5 * M, saveAs: 'feeding', feedType: 'formula', method: 'bottle', ...over,
+    });
+    useAppStore.setState({
+      timers: [timer('bare', { childId: 'c2', feedType: undefined, method: undefined }), timer('own', { childId: 'c2', amount: 80 }), timer('stray', {})],
+    });
+    s().openTimerEdit('own');
+    expect(s().te.amount).toBe(80);
+    s().openTimerEdit('stray');
+    expect(s().te.amount).toBeUndefined();
+    s().setTE({ feedType: 'solid', method: 'self' });
+    expect(s().te.amount).toBeUndefined(); // not the selected child's 60
+    s().openTimerEdit('bare');
+    expect(draft()).toEqual({ amount: 150, edited: false });
+    s().saveTimerDetails();
+    expect(s().timers[0].amount).toBe(150);
+    s().openTimerEdit('bare');
+    s().setTE({ amount: 0 });
+    s().saveTimerDetails();
+    s().openTimerEdit('bare');
+    s().saveTimerDetails();
+    expect(s().timers[0].amount).toBeUndefined();
+  });
+
+  it('a quick timer carries what it will save, through the server name and back', () => {
+    s().startQuickTimer();
+    const tm = s().timers[0];
+    const details = { feedType: 'formula', method: 'bottle', startSide: 'left', amount: 120 };
+    expect(tm).toMatchObject(details);
+    expect(serverTimerToTimer({ id: 9, name: encodeTimerName(tm), start: tm.start }, 'c1')).toMatchObject(details);
+    // A feed logged meanwhile does not change what the card already shows.
+    useAppStore.setState({ entries: [feed('later', 'c1', 1, 'formula', 'bottle', 200), ...s().entries] });
+    s().stopTimer(tm.id);
+    expect(saved()).toMatchObject({ feedType: 'formula', method: 'bottle', amount: 120 });
+  });
+
+  it('changing what a timer saves as drops the old activity\'s details, and feeding seeds its own', async () => {
+    const timer: Timer = {
+      id: 't1', serverId: 77, childId: 'c2', activity: 'feeding', name: 'Feeding', start: NOW - 5 * M,
+      saveAs: 'feeding', feedType: 'solid', method: 'self', startSide: 'left', amount: 45,
+    };
+    useAppStore.setState({ connection: { mode: 'server', serverUrl: 'http://x', token: 't' }, offline: false, timers: [timer] });
+    s().setTimerSaveAs('t1', 'feeding');
+    expect(s().timers[0]).toEqual(timer);
+    s().setTimerSaveAs('t1', 'pumping');
+    s().setTimerSaveAs('t1', 'feeding');
+    await flush();
+    expect((h.timerUpdated as Timer[]).map(encodeTimerName)).toEqual([
+      'Pumping · v1',
+      'Feeding · v1 · ft:formula · m:bottle · s:left · amt:150',
+    ]);
   });
 });
 
@@ -3517,13 +3667,13 @@ describe('re-aiming a feeding sheet re-seeds what that child was last fed', () =
     expect(seeds()).toEqual({ feedType: 'solid', method: 'self', startSide: 'right' });
   });
 
-  it('drops a stale amount when the re-seed crosses the volume/level line', () => {
+  it('replaces a stale amount when the re-seed crosses the volume/level line', () => {
     // Mira's seeds put the draft on the intake scale, Ivo's on millilitres. An
-    // intake of 3 is not 3 ml, so the number left behind is meaningless there.
+    // intake of 3 is not 3 ml, so Ivo's own last bottle takes its place.
     s().openSheet('feeding');
     s().setTE({ amount: 3 });
     s().setSheetChildren(['c2']);
-    expect(s().te.amount).toBeUndefined();
+    expect(s().te.amount).toBe(120);
   });
 
   it('drops a stale amount when the re-seed crosses the liquid/solid line', () => {
