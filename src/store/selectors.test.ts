@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { Connection } from '@/data/repository';
-import { activeTreatmentsForChildToday, bathGivenToday, BATH_RHYTHM_DEFAULT, clampBathInterval, clampMinuteOfDay, treatmentCooldownState, treatmentDoseScalars, treatmentDueHint, treatmentDueList, treatmentDueState, treatmentsAllGiven, endAnchorVisible, entriesForChild, fmtDayStartHour, fmtMinuteOfDay, isTreatmentActiveToday, isNapStart, lastDiaperMinAgo, lastFeedEndMinAgo, lastFeedForChild, lastFeedStartMinAgo, lastSleepStartMinAgo, lastWakeMinAgo, legacyBathRhythm, minuteOfDayIsNap, nextStartSide, measurementsForChild, overruleLasted, parseMinuteOfDay, rhythmForChild, runningTimer, selectServerMode, startOfDay, teDurationMin, teEnd, teStart, timersForChild, washDueState } from '@/store/selectors';
+import { activeTreatmentsForChildToday, bathGivenToday, BATH_RHYTHM_DEFAULT, clampBathInterval, clampMinuteOfDay, treatmentCooldownState, treatmentDoseScalars, treatmentDueHint, treatmentDueList, treatmentDueState, treatmentsAllGiven, endAnchorVisible, entriesForChild, fmtDayStartHour, fmtMinuteOfDay, isTreatmentActiveToday, isNapStart, lastDiaperMinAgo, lastFeedEndMinAgo, lastFeedForChild, lastFeedStartMinAgo, lastSleepStartMinAgo, lastWakeMinAgo, legacyBathRhythm, minuteOfDayIsNap, newestFeeding, nextStartSide, measurementsForChild, overruleLasted, parseMinuteOfDay, rhythmForChild, runningTimer, selectServerMode, startOfDay, teDurationMin, teEnd, teStart, timersForChild, washDueState } from '@/store/selectors';
 import type { BathRhythm, Treatment, Entry, LastFeed, Measurement, Timer } from '@/types/models';
 import type { TimeEntryState } from '@/types/timeEntry';
 
@@ -126,6 +126,18 @@ describe('endAnchorVisible', () => {
   });
   it('is hidden when the anchor is in the future', () => {
     expect(endAnchorVisible(NOW + 5 * M, NOW - 60 * M, NOW)).toBe(false);
+  });
+});
+
+describe('newestFeeding', () => {
+  const feed = (id: string, start: number): Entry => ({
+    id, childId: 'c1', type: 'feeding', start, end: start + 1, feedType: 'formula', method: 'bottle', amount: null, tags: [],
+  });
+  const diaper: Entry = { id: 'd', childId: 'c1', type: 'diaper', time: NOW, wet: true, solid: false, color: null, tags: [] };
+
+  it('picks by start time, whatever the array order, and ignores other activities', () => {
+    expect(newestFeeding([diaper, feed('old', NOW - 90 * M), feed('new', NOW - 10 * M), feed('mid', NOW - 50 * M)])?.id).toBe('new');
+    expect(newestFeeding([diaper])).toBeUndefined();
   });
 });
 

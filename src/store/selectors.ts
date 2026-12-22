@@ -111,11 +111,16 @@ export function teDurationMin(te: TimeEntryState, now: number): number {
   return Math.max(0, Math.round((teEnd(te, now) - s) / M));
 }
 
-/** Suggested breast to start the next feed on: the opposite of last time. */
-export function nextStartSide(entries: Entry[]): 'left' | 'right' {
-  const last = entries
+/** By `start`, since `entries` is in no guaranteed order. */
+export function newestFeeding(entries: Entry[]): Extract<Entry, { type: 'feeding' }> | undefined {
+  return entries
     .filter((e): e is Extract<Entry, { type: 'feeding' }> => e.type === 'feeding')
     .sort((a, b) => b.start - a.start)[0];
+}
+
+/** Suggested breast to start the next feed on: the opposite of last time. */
+export function nextStartSide(entries: Entry[]): 'left' | 'right' {
+  const last = newestFeeding(entries);
   if (!last) return 'left';
   const side =
     last.method === 'left'
