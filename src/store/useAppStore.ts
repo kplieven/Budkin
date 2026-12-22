@@ -109,6 +109,7 @@ import {
   legacyBathRhythm,
   NAP_WINDOW_END_DEFAULT,
   NAP_WINDOW_START_DEFAULT,
+  newestFeeding,
   nextStartSide,
   overruleLasted,
   reorder,
@@ -1295,11 +1296,14 @@ function feedingSeeds(
   s: Pick<AppState, 'entries' | 'lastFeed' | 'legacyLastFeed'>,
   childId: string | undefined,
 ): { feedType: FeedType; method: FeedMethod; startSide: 'left' | 'right' } {
-  const last = lastFeedForChild(s.lastFeed, childId, s.legacyLastFeed);
+  const entries = entriesForChild(s.entries, childId);
+  // `lastFeed` is whatever was SAVED last, which an edit or a back-dated log makes an old
+  // feed, so it only answers for a child with no feeding loaded.
+  const last = newestFeeding(entries) ?? lastFeedForChild(s.lastFeed, childId, s.legacyLastFeed);
   return {
     feedType: last.feedType || 'breast',
     method: last.method === 'left' ? 'right' : last.method === 'right' ? 'left' : last.method || 'left',
-    startSide: nextStartSide(entriesForChild(s.entries, childId)),
+    startSide: nextStartSide(entries),
   };
 }
 
@@ -3327,7 +3331,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
       // so the two routinely disagree.
       const seeds = feedingSeeds(s, tm.childId);
       te.feedType = tm.feedType ?? seeds.feedType;
-      te.method = tm.method ?? seeds.method;
+      // Without a feed type, `method` is left over from pumping (see `setTimerSaveAs`).
+      te.method = (tm.feedType && tm.method) ?? seeds.method;
       te.startSide = tm.startSide ?? seeds.startSide;
       if (tm.amount != null) te.amount = tm.amount;
     }
@@ -4118,12 +4123,15 @@ export const useAppStore = create<AppStore>((set, get) => ({
     const base = { id: 'e' + now, childId, tags: savedTags, notes: tm.notes };
     let entry: Entry;
     if (saveAs === 'feeding') {
-      const feedType = tm.feedType ?? 'breast';
-      const method = tm.method ?? 'left';
+      // No feed type means nobody chose one: save what `openTimerEdit` would have shown.
+      const seeds = tm.feedType ? null : feedingSeeds(s, childId);
+      const feedType = seeds?.feedType ?? tm.feedType ?? 'breast';
+      const method = seeds?.method ?? tm.method ?? 'left';
+      const startSide = tm.startSide ?? seeds?.startSide;
       // mirror save()'s breastfeeding "both" startSide-as-tag conversion
       const tags =
-        feedType === 'breast' && method === 'both' && tm.startSide && !savedTags.includes(tm.startSide)
-          ? [...savedTags, tm.startSide]
+        feedType === 'breast' && method === 'both' && startSide && !savedTags.includes(startSide)
+          ? [...savedTags, startSide]
           : savedTags;
       entry = { ...base, tags, type: 'feeding', start: tm.start, end: resolvedEnd, feedType, method, amount: tm.amount ?? null };
     } else if (saveAs === 'pumping') {

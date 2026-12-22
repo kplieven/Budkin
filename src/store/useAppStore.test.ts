@@ -49,7 +49,7 @@ import { enqueueEntries, enqueueEntry } from '@/data/queue';
 import { addPendingOp, clearPendingOps } from '@/data/pendingOps';
 import type { PendingOp } from '@/data/pendingOps';
 import { clearAdoptTarget, loadAdoptTarget, saveAdoptTarget } from '@/data/adoptTarget';
-import type { Child, Treatment, Entry, Measurement, MilestoneEntry, Profile, PhotoChange, Tag, Timer } from '@/types/models';
+import type { Child, Treatment, Entry, FeedMethod, FeedType, Measurement, MilestoneEntry, Profile, PhotoChange, Tag, Timer } from '@/types/models';
 import type { LoadSlice } from '@/data/repository';
 
 // Shared mock state (hoisted so the vi.mock factories can close over it).
@@ -693,6 +693,80 @@ describe('the feeding prefill is scoped to the sheet\'s child', () => {
     });
     s().openTimerEdit('t9');
     expect(s().te.startSide).toBe('left');
+  });
+});
+
+describe('a feeding defaults to the child\'s latest loaded feed', () => {
+  const mira: Child = { id: 'c1', first: 'Mira', last: 'O', birth: NOW - 200 * 86400000, color: '#fff' };
+  const ivo: Child = { id: 'c2', first: 'Ivo', last: 'O', birth: NOW - 200 * 86400000, color: '#eee' };
+  const feed = (id: string, childId: string, minAgo: number, feedType: FeedType, method: FeedMethod): Entry => ({
+    id, childId, type: 'feeding', start: NOW - minAgo * M, end: NOW - minAgo * M + 10 * M, feedType, method, amount: null, tags: [],
+  });
+  const picked = () => ({ feedType: s().te.feedType, method: s().te.method });
+  const stopped = () => s().entries[0] as Extract<Entry, { type: 'feeding' }>;
+
+  // An old breast feed listed first, a newer formula one, a sibling's newer still, and a
+  // cache that disagrees: only the newest feed of the right child gives formula/bottle.
+  beforeEach(() => {
+    useAppStore.setState({
+      connection: { mode: 'local' },
+      children: [mira, ivo],
+      selectedChildId: 'c1',
+      entries: [feed('old', 'c1', 3000, 'breast', 'left'), feed('new', 'c1', 120, 'formula', 'bottle'), feed('sib', 'c2', 30, 'solid', 'self')],
+      lastFeed: { c1: { feedType: 'breast', method: 'left' } },
+    });
+  });
+
+  it('openSheet reads the newest feed, not array order, a stale cache or a sibling', () => {
+    s().openSheet('feeding');
+    expect(picked()).toEqual({ feedType: 'formula', method: 'bottle' });
+  });
+
+  it('editing an old breast feed leaves the default alone', () => {
+    s().openEdit('old');
+    s().setTE({ notes: 'fixed' });
+    s().save();
+    s().openSheet('feeding');
+    expect(picked()).toEqual({ feedType: 'formula', method: 'bottle' });
+  });
+
+  it('back-dating a breast feed leaves the default alone', () => {
+    s().openSheet('feeding');
+    s().setTE({ feedType: 'breast', method: 'left' });
+    s().setStartedAt(NOW - 620 * M);
+    s().setEndedAbs(NOW - 600 * M);
+    s().save();
+    expect(stopped().feedType).toBe('breast');
+    s().openSheet('feeding');
+    expect(picked()).toEqual({ feedType: 'formula', method: 'bottle' });
+  });
+
+  it('a quick timer stops as the latest feed of the child it was started for', () => {
+    s().startQuickTimer();
+    const { id } = s().timers[0];
+    useAppStore.setState({ selectedChildId: 'c2' });
+    s().stopTimer(id);
+    expect(stopped()).toMatchObject({ childId: 'c1', feedType: 'formula', method: 'bottle', amount: null, tags: [] });
+  });
+
+  it('a stopped timer seeded with breast "both" is tagged with the suggested start side', () => {
+    useAppStore.setState({
+      entries: [{ ...feed('both', 'c1', 120, 'breast', 'both'), tags: ['left'] }],
+    });
+    s().startQuickTimer();
+    s().stopTimer(s().timers[0].id);
+    expect(stopped()).toMatchObject({ feedType: 'breast', method: 'both', tags: ['right'] });
+  });
+
+  it('a pumping timer switched to feeding never pairs its pumping side with the seeded type', () => {
+    useAppStore.setState({
+      timers: [{ id: 't1', childId: 'c1', activity: 'pumping', name: 'Pumping', start: NOW - 5 * M, saveAs: 'pumping', method: 'both' }],
+    });
+    s().setTimerSaveAs('t1', 'feeding');
+    s().openTimerEdit('t1');
+    expect(picked()).toEqual({ feedType: 'formula', method: 'bottle' });
+    s().stopTimer('t1');
+    expect(stopped()).toMatchObject({ feedType: 'formula', method: 'bottle' });
   });
 });
 
@@ -3456,6 +3530,7 @@ describe('re-aiming a feeding sheet re-seeds what that child was last fed', () =
     // Switching from a liquid feeder to a solid feeder (or back) changes units
     // (ml <-> g, fl oz <-> oz), so the draft amount must not carry across.
     useAppStore.setState({
+      entries: [],
       lastFeed: { c1: { feedType: 'formula', method: 'bottle' }, c2: { feedType: 'solid', method: 'self' } },
     });
     s().openSheet('feeding');
@@ -3473,6 +3548,7 @@ describe('re-aiming a feeding sheet re-seeds what that child was last fed', () =
 
   it('keeps the amount when re-aiming between two solid-fed siblings', () => {
     useAppStore.setState({
+      entries: [],
       lastFeed: { c1: { feedType: 'solid', method: 'parent' }, c2: { feedType: 'solid', method: 'self' } },
     });
     s().openSheet('feeding');
@@ -7346,12 +7422,12 @@ describe('saveTimerDetails: persisting edits to a running timer', () => {
     expect(e.notes).toBe('down easy');
   });
 
-  it('a timer with no saved metadata still stops with the existing default behavior (regression guard)', () => {
+  it('a timer with no saved metadata and no feeding history stops as the breast default Edit shows', () => {
     useAppStore.setState({ timers: [feedingTimer('t2')] });
     s().stopTimer('t2');
     const e = s().entries[0] as Extract<Entry, { type: 'feeding' }>;
     expect(e.feedType).toBe('breast');
-    expect(e.method).toBe('left');
+    expect(e.method).toBe('right'); // LAST_FEED_DEFAULT's 'left', alternated
     expect(e.amount).toBeNull();
     expect(e.tags).toEqual([]);
   });
