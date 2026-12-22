@@ -15,6 +15,7 @@ import { TimeAdjuster } from '@/components/TimeAdjuster';
 import { Txt } from '@/components/Txt';
 import { useWebPullToRefresh } from '@/features/dashboard/useWebPullToRefresh';
 import { childAttribution } from '@/features/activity/childAttribution';
+import { detailFor } from '@/features/activity/detail';
 import { ACTIVITY_LABEL, TIMER_SAVE_OPTIONS } from '@/lib/activities';
 import { hexA } from '@/lib/color';
 import { fmtAgo, fmtElapsedClock } from '@/lib/format';
@@ -133,6 +134,12 @@ export default function Timers() {
                   <Txt weight={500} size={12.5} color={t.dim}>
                     started {fmtAgo(tm.start, now)}
                   </Txt>
+                  {/* What Stop & save will record. Notes stay in the editor: they can be long. */}
+                  {tm.saveAs === 'feeding' && tm.feedType && (
+                    <Txt weight={500} size={12.5} color={t.dim}>
+                      {detailFor({ ...tm, notes: undefined })}
+                    </Txt>
+                  )}
                   {isServer && <SyncBadge synced={tm.serverId != null} />}
                 </View>
                 <PulsingDot color={color} />

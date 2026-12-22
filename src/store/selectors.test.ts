@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 
 import type { Connection } from '@/data/repository';
-import { activeTreatmentsForChildToday, bathGivenToday, BATH_RHYTHM_DEFAULT, clampBathInterval, clampMinuteOfDay, treatmentCooldownState, treatmentDoseScalars, treatmentDueHint, treatmentDueList, treatmentDueState, treatmentsAllGiven, endAnchorVisible, entriesForChild, fmtDayStartHour, fmtMinuteOfDay, isTreatmentActiveToday, isNapStart, lastDiaperMinAgo, lastFeedEndMinAgo, lastFeedForChild, lastFeedStartMinAgo, lastSleepStartMinAgo, lastWakeMinAgo, legacyBathRhythm, minuteOfDayIsNap, newestFeeding, nextStartSide, measurementsForChild, overruleLasted, parseMinuteOfDay, rhythmForChild, runningTimer, selectServerMode, startOfDay, teDurationMin, teEnd, teStart, timersForChild, washDueState } from '@/store/selectors';
-import type { BathRhythm, Treatment, Entry, LastFeed, Measurement, Timer } from '@/types/models';
+import { activeTreatmentsForChildToday, bathGivenToday, BATH_RHYTHM_DEFAULT, clampBathInterval, clampMinuteOfDay, treatmentCooldownState, treatmentDoseScalars, treatmentDueHint, treatmentDueList, treatmentDueState, treatmentsAllGiven, endAnchorVisible, entriesForChild, fmtDayStartHour, fmtMinuteOfDay, isTreatmentActiveToday, isNapStart, lastDiaperMinAgo, lastFeedAmount, lastFeedEndMinAgo, lastFeedForChild, lastFeedStartMinAgo, lastSleepStartMinAgo, lastWakeMinAgo, legacyBathRhythm, minuteOfDayIsNap, newestFeeding, nextStartSide, measurementsForChild, overruleLasted, parseMinuteOfDay, rhythmForChild, runningTimer, selectServerMode, startOfDay, teDurationMin, teEnd, teStart, timersForChild, washDueState } from '@/store/selectors';
+import type { BathRhythm, Treatment, Entry, FeedMethod, FeedType, LastFeed, Measurement, Timer } from '@/types/models';
 import type { TimeEntryState } from '@/types/timeEntry';
 
 const NOW = 1_700_000_000_000;
@@ -138,6 +138,30 @@ describe('newestFeeding', () => {
   it('picks by start time, whatever the array order, and ignores other activities', () => {
     expect(newestFeeding([diaper, feed('old', NOW - 90 * M), feed('new', NOW - 10 * M), feed('mid', NOW - 50 * M)])?.id).toBe('new');
     expect(newestFeeding([diaper])).toBeUndefined();
+  });
+});
+
+describe('lastFeedAmount', () => {
+  const feed = (start: number, feedType: FeedType, method: FeedMethod, amount: number | null): Entry => ({
+    id: `f${start}`, childId: 'c1', type: 'feeding', start, end: start + 1, feedType, method, amount, tags: [],
+  });
+
+  it('takes the newest feed of the kind that has an amount, whatever the array order', () => {
+    const entries = [
+      feed(NOW - 300 * M, 'formula', 'bottle', 90),
+      feed(NOW - 200 * M, 'breast', 'bottle', 117.5), // any bottle shares one amount
+      feed(NOW - 250 * M, 'solid', 'self', 60),
+      feed(NOW - 100 * M, 'formula', 'bottle', 0),
+      feed(NOW - 50 * M, 'fortified', 'bottle', null),
+    ];
+    expect(lastFeedAmount(entries, 'volume')).toBe(117.5);
+    expect(lastFeedAmount(entries, 'solid')).toBe(60);
+  });
+
+  it('never offers an intake level, nor reads one as a volume', () => {
+    const entries = [feed(NOW - 10 * M, 'breast', 'left', 3)];
+    expect(lastFeedAmount(entries, 'level')).toBeUndefined();
+    expect(lastFeedAmount(entries, 'volume')).toBeUndefined();
   });
 });
 
