@@ -43,6 +43,10 @@ export interface Prefs {
   showGrowthReference: boolean;
   /** Home tiles switched off on this device; see `sanitizeHiddenActivities`. */
   hiddenActivities: ActivityType[];
+  /** Periodic server pull while the app stays in the foreground (kiosk use). Off by
+   *  default; the pull interval is `autoRefreshIntervalSec`. */
+  autoRefreshEnabled: boolean;
+  autoRefreshIntervalSec: number;
 }
 
 /** Fields Budkin no longer writes, kept readable so a stored value can be migrated
