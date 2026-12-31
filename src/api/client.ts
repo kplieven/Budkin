@@ -40,15 +40,18 @@ import type {
 } from '@/types/models';
 
 export class ApiError extends Error {
+  readonly validationFields: readonly string[];
+
   /** `cause` carries whatever actually failed. The transport errors below are written
    *  for the user, so without it a client-side failure reads as an unreachable server. */
   constructor(
     public status: number,
     message: string,
-    options?: { cause?: unknown },
+    options?: { cause?: unknown; validationFields?: string[] },
   ) {
     super(message, options);
     this.name = 'ApiError';
+    this.validationFields = options?.validationFields ?? [];
   }
 }
 
@@ -161,6 +164,35 @@ export function secToDuration(sec: number): string {
   const pad = (n: number) => String(n).padStart(2, '0');
   const hms = `${pad(Math.floor(rem / 3600))}:${pad(Math.floor((rem % 3600) / 60))}:${pad(rem % 60)}`;
   return days ? `${days} ${hms}` : hms;
+}
+
+const MEDICATION_DOSE_PREFIX = 'Dose (Budkin): ';
+
+/** Escape the unit onto one line while leaving ordinary units readable in Baby Buddy. */
+function appendMedicationDose(notes: string | undefined, dosage: number | undefined, unit: string): string {
+  const line = `${MEDICATION_DOSE_PREFIX}${dosage ?? '—'} ${JSON.stringify(unit).slice(1, -1)}`;
+  return notes ? `${notes}\n${line}` : line;
+}
+
+function readMedicationDose(notes: string | undefined) {
+  if (!notes) return;
+  const lines = notes.split(/\r?\n/);
+  const index = lines.findIndex((line) => line.startsWith(MEDICATION_DOSE_PREFIX));
+  if (index === -1) return;
+  const match = /^(—|-?\d+(?:\.\d+)?(?:e[+-]?\d+)?) (.+)$/.exec(lines[index].slice(MEDICATION_DOSE_PREFIX.length));
+  if (!match) return;
+  const dosage = match[1] === '—' ? undefined : Number(match[1]);
+  if (dosage !== undefined && !Number.isFinite(dosage)) return;
+
+  try {
+    const dosageUnit = asString(JSON.parse(`"${match[2]}"`));
+    if (!dosageUnit) return;
+    lines.splice(index, 1);
+    return { dosage, dosageUnit, notes: lines.join('\n') || undefined };
+  } catch {
+    // Keep an edited or malformed line visible as ordinary note text.
+    return;
+  }
 }
 
 // A bath is a Note tagged `bath` plus the wash size. Tags are the source of truth on
@@ -706,13 +738,22 @@ export class BabybuddyClient {
         throw new ApiError(res.status, 'Invalid token for this server.');
       }
       let detail = '';
+      let validationFields: string[] | undefined;
       try {
         const body = await res.text();
         if (body) detail = ' ' + body.slice(0, 300);
+        if (res.status === 400 && body) {
+          const errors: unknown = JSON.parse(body);
+          if (errors && typeof errors === 'object' && !Array.isArray(errors)) {
+            validationFields = Object.entries(errors)
+              .filter(([, messages]) => Array.isArray(messages) && messages.some((message) => typeof message === 'string'))
+              .map(([field]) => field);
+          }
+        }
       } catch {
-        /* ignore body read errors */
+        /* Keep the status and any readable detail. */
       }
-      throw new ApiError(res.status, `Request failed (${res.status}).${detail}`);
+      throw new ApiError(res.status, `Request failed (${res.status}).${detail}`, { validationFields });
     }
     if (res.status === 204) return undefined as T;
     return (await res.json()) as T;
@@ -895,20 +936,26 @@ export class BabybuddyClient {
     const data = await this.request<Paginated<any>>(
       `/medication/?child=${childId}&ordering=-time&limit=${limit}&offset=${offset}`,
     );
-    return data.results.map((r) => ({
-      id: `medication-${r.id}`,
-      serverId: r.id,
-      childId,
-      type: 'medication',
-      time: fromISO(r.time),
-      name: r.name ?? '',
-      // dosage is a plain number; dosage_unit is free text (never unit-converted).
-      dosage: r.dosage != null ? Number(r.dosage) : undefined,
-      dosageUnit: r.dosage_unit || undefined,
-      nextDoseIntervalSec: r.next_dose_interval ? durationToSec(r.next_dose_interval) : undefined,
-      notes: r.notes || undefined,
-      tags: (r.tags ?? []).map((t: any) => (typeof t === 'string' ? t : t.name)),
-    }));
+    return data.results.map((r) => {
+      const notes = asString(r.notes);
+      const fallback = readMedicationDose(notes);
+      // Take the native amount and unit together if the record was edited in Baby Buddy.
+      const nativeDose = { dosage: r.dosage != null ? Number(r.dosage) : undefined, dosageUnit: r.dosage_unit || undefined };
+      const dose = fallback && nativeDose.dosage === undefined && nativeDose.dosageUnit === undefined ? fallback : nativeDose;
+      return {
+        id: `medication-${r.id}`,
+        serverId: r.id,
+        childId,
+        type: 'medication',
+        time: fromISO(r.time),
+        name: r.name ?? '',
+        dosage: dose.dosage,
+        dosageUnit: dose.dosageUnit,
+        nextDoseIntervalSec: r.next_dose_interval ? durationToSec(r.next_dose_interval) : undefined,
+        notes: fallback ? fallback.notes : notes,
+        tags: tagNames(r.tags),
+      };
+    });
   }
 
   async listPumping(childId: string, limit = 50, offset = 0): Promise<PumpingEntry[]> {
@@ -1159,15 +1206,13 @@ export class BabybuddyClient {
       case 'temperature':
         return { child, time: toISO(entry.time), temperature: entry.value, notes: entry.notes ?? '', tags };
       case 'medication': {
-        // dosage, unit and interval have unknown server nullability, so they are omitted
-        // when unset rather than sent as null: a partly-filled entry then validates and
-        // DRF keeps its own defaults.
-        const body: Record<string, unknown> = { child, time: toISO(entry.time), name: entry.name, tags };
+        const body: Record<string, unknown> = { child, time: toISO(entry.time), name: entry.name, notes: entry.notes ?? '', tags };
         if (entry.dosage != null) body.dosage = entry.dosage;
-        if (entry.dosageUnit) body.dosage_unit = entry.dosageUnit;
+        if (entry.dosageUnit) {
+          const unit = entry.dosageUnit;
+          body.dosage_unit = unit === 'mL' ? 'ml' : unit === 'tablet' ? 'tablets' : unit;
+        }
         if (entry.nextDoseIntervalSec != null) body.next_dose_interval = secToDuration(entry.nextDoseIntervalSec);
-        // Always sent: an empty string is what clears it on a PATCH edit.
-        body.notes = entry.notes ?? '';
         return body;
       }
       case 'bath':
@@ -1179,20 +1224,43 @@ export class BabybuddyClient {
     }
   }
 
+  private async writeEntry(path: string, method: 'POST' | 'PATCH', entry: Entry, childServerId: number) {
+    const body = this.buildBody(entry, childServerId);
+    if (entry.type === 'medication' && method === 'PATCH') {
+      // PATCH leaves omitted fields unchanged. An edit can clear either part of a dose.
+      body.dosage ??= null;
+      body.dosage_unit ??= '';
+    }
+    const write = (payload: Record<string, unknown>) =>
+      this.request<{ id?: number }>(path, { method, body: JSON.stringify(payload) });
+
+    try {
+      return await write(body);
+    } catch (error) {
+      // A field validation error confirms the write did not happen, so retrying a POST is safe.
+      if (
+        entry.type !== 'medication' || !entry.dosageUnit || !(error instanceof ApiError)
+        || error.status !== 400 || !error.validationFields.includes('dosage_unit')
+      ) {
+        throw error;
+      }
+      return write({
+        ...body,
+        dosage: null,
+        dosage_unit: '',
+        notes: appendMedicationDose(entry.notes, entry.dosage, entry.dosageUnit),
+      });
+    }
+  }
+
   async createEntry(entry: Entry, childServerId: number): Promise<number | undefined> {
-    const res = await this.request<{ id?: number }>(`/${ENDPOINT[entry.type]}/`, {
-      method: 'POST',
-      body: JSON.stringify(this.buildBody(entry, childServerId)),
-    });
+    const res = await this.writeEntry(`/${ENDPOINT[entry.type]}/`, 'POST', entry, childServerId);
     return res?.id;
   }
 
   async updateEntry(entry: Entry, childServerId: number): Promise<void> {
     if (entry.serverId == null) return;
-    await this.request(`/${ENDPOINT[entry.type]}/${entry.serverId}/`, {
-      method: 'PATCH',
-      body: JSON.stringify(this.buildBody(entry, childServerId)),
-    });
+    await this.writeEntry(`/${ENDPOINT[entry.type]}/${entry.serverId}/`, 'PATCH', entry, childServerId);
   }
 
   async deleteEntry(type: ActivityType, serverId: number): Promise<void> {

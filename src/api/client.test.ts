@@ -1,4 +1,3 @@
-import { convertFormDataAsync } from 'expo/src/winter/fetch/convertFormData';
 import { installFormDataPatch } from 'expo/src/winter/FormData';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -937,18 +936,16 @@ describe('temperature serialization', () => {
   });
 });
 
-// Medication is a POINT event on /api/medication/ (present in Baby Buddy master,
-// absent from the published docs): a required name + a single `time`, plus an
-// optional dosage (number) + free-text dosage_unit + next_dose_interval duration
-// + notes + tags.
 describe('medication serialization', () => {
   const ISO = '2026-03-04T18:30:00.000Z';
 
-  function stubFetch(response: unknown) {
-    const calls: { url: string; body: any }[] = [];
+  function stubFetch(response: unknown, ...rejections: { status: number; body: unknown }[]) {
+    const calls: { url: string; method: string | undefined; body: any }[] = [];
     const fn = vi.fn(async (url: string, init?: RequestInit) => {
       const raw = init?.body;
-      calls.push({ url, body: typeof raw === 'string' ? JSON.parse(raw) : raw });
+      calls.push({ url, method: init?.method, body: typeof raw === 'string' ? JSON.parse(raw) : raw });
+      const rejection = rejections.shift();
+      if (rejection) return { ok: false, status: rejection.status, text: async () => JSON.stringify(rejection.body) } as Response;
       return { ok: true, status: 200, json: async () => response, text: async () => JSON.stringify(response) } as Response;
     });
     vi.stubGlobal('fetch', fn);
@@ -973,7 +970,7 @@ describe('medication serialization', () => {
     const entry: Entry = { id: 'md1', childId: 'c1', type: 'medication', time: TIME, name: 'Paracetamol', dosage: 2.5, dosageUnit: 'mL', notes: 'for the fever', tags: ['Fussy'] };
     await client().createEntry(entry, 1);
     expect(calls[0].url).toContain('/medication/');
-    expect(calls[0].body).toEqual({ child: 1, time: ISO, name: 'Paracetamol', dosage: 2.5, dosage_unit: 'mL', notes: 'for the fever', tags: ['Fussy'] });
+    expect(calls[0].body).toEqual({ child: 1, time: ISO, name: 'Paracetamol', dosage: 2.5, dosage_unit: 'ml', notes: 'for the fever', tags: ['Fussy'] });
   });
 
   it('buildBody omits unset dosage/unit/interval but always sends notes (blankable, like temperature)', async () => {
@@ -981,11 +978,6 @@ describe('medication serialization', () => {
     const entry: Entry = { id: 'md2', childId: 'c1', type: 'medication', time: TIME, name: 'Vitamin D', tags: [] };
     await client().createEntry(entry, 1);
     expect(calls[0].body).toEqual({ child: 1, time: ISO, name: 'Vitamin D', notes: '', tags: [] });
-    // numeric/duration fields whose server nullability is unknown are omitted when unset
-    for (const k of ['dosage', 'dosage_unit', 'next_dose_interval']) {
-      expect(k in calls[0].body).toBe(false);
-    }
-    expect(calls[0].body.notes).toBe('');
   });
 
   it('buildBody serializes next_dose_interval as a duration string when set', async () => {
@@ -1029,7 +1021,86 @@ describe('medication serialization', () => {
     await client().createEntry(entry, 1);
     stubFetch({ count: 1, next: null, previous: null, results: [{ id: 88, ...create[0].body }] });
     const back = (await client().listMedication('c1'))[0];
-    expect(back).toMatchObject({ type: 'medication', time: TIME, name: 'Ibuprofen', dosage: 5, dosageUnit: 'mL', notes: 'evening', serverId: 88 });
+    expect(back).toMatchObject({ type: 'medication', time: TIME, name: 'Ibuprofen', dosage: 5, dosageUnit: 'ml', notes: 'evening', serverId: 88 });
+  });
+
+  const customDose: Entry = {
+    id: 'md5', childId: 'c1', type: 'medication', time: TIME, name: 'Vitamin D',
+    dosage: 400, dosageUnit: 'IU', nextDoseIntervalSec: 21600, notes: 'Evening dose\nGiven with dinner.', tags: ['Routine'],
+  };
+  const unitRejection = { status: 400, body: { dosage_unit: ['"IU" is not a valid choice.'] } };
+
+  it('uses the native fields when the server accepts a custom unit', async () => {
+    const calls = stubFetch({ id: 21 });
+    await client().createEntry(customDose, 1);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].body).toMatchObject({ dosage: 400, dosage_unit: 'IU', notes: customDose.notes });
+  });
+
+  it('round-trips a rejected unit through the medication note without changing the amount or user notes', async () => {
+    const calls = stubFetch({ id: 21 }, unitRejection);
+    expect(await client().createEntry(customDose, 1)).toBe(21);
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toEqual({
+      url: calls[0].url,
+      method: 'POST',
+      body: {
+        ...calls[0].body,
+        dosage: null,
+        dosage_unit: '',
+        notes: `${customDose.notes}\nDose (Budkin): 400 IU`,
+      },
+    });
+    stubFetch({ results: [{ id: 21, ...calls[1].body }] });
+    const [back] = await client().listMedication('c1');
+    expect(back).toEqual({ ...customDose, id: 'medication-21', serverId: 21 });
+  });
+
+  it('switches representations in place and preserves the other medication fields', async () => {
+    const toNote = stubFetch({ id: 21 }, unitRejection);
+    await client().updateEntry({ ...customDose, serverId: 21 }, 1);
+    expect(toNote).toHaveLength(2);
+    expect(toNote[1]).toEqual({
+      url: 'https://x/api/medication/21/',
+      method: 'PATCH',
+      body: { ...toNote[0].body, dosage: null, dosage_unit: '', notes: `${customDose.notes}\nDose (Budkin): 400 IU` },
+    });
+
+    stubFetch({ results: [{ id: 21, ...toNote[1].body }] });
+    const [back] = await client().listMedication('c1');
+    const toNative = stubFetch({ id: 21 });
+    await client().updateEntry({ ...back, dosage: 1, dosageUnit: 'tablet' }, 1);
+    expect(toNative).toHaveLength(1);
+    expect(toNative[0]).toEqual({
+      url: toNote[1].url,
+      method: 'PATCH',
+      body: { ...toNote[1].body, dosage: 1, dosage_unit: 'tablets', notes: customDose.notes },
+    });
+  });
+
+  it('can clear the dose after reading a note-backed record', async () => {
+    stubFetch({ results: [{ id: 21, time: ISO, dosage: null, dosage_unit: '', notes: 'Dose (Budkin): — IU' }] });
+    const [back] = await client().listMedication('c1');
+    expect(back).toMatchObject({ dosage: undefined, dosageUnit: 'IU', notes: undefined });
+    const calls = stubFetch({ id: 21 });
+    await client().updateEntry({ ...back, dosageUnit: undefined }, 1);
+    expect(calls[0].body).toMatchObject({ dosage: null, dosage_unit: '', notes: '' });
+  });
+
+  it('reads the native pair when the server record has both forms and preserves ordinary notes', async () => {
+    stubFetch({ results: [{ id: 21, time: ISO, dosage: 2, dosage_unit: 'drops', notes: 'Dose: 400 IU\nDose (Budkin): 400 IU\nGiven with dinner.' }] });
+    const [back] = await client().listMedication('c1');
+    expect(back).toMatchObject({ dosage: 2, dosageUnit: 'drops', notes: 'Dose: 400 IU\nGiven with dinner.' });
+  });
+
+  it.each([
+    { status: 400, body: { dosage: ['A valid number is required.'] } },
+    { status: 400, body: { detail: 'The request mentioned dosage_unit.' } },
+    { status: 500, body: { dosage_unit: ['The outcome of this write is unknown.'] } },
+  ])('does not retry a create without a field validation error on the unit (%j)', async (rejection) => {
+    const calls = stubFetch({ id: 21 }, rejection);
+    await expect(client().createEntry(customDose, 1)).rejects.toMatchObject({ status: rejection.status });
+    expect(calls).toHaveLength(1);
   });
 });
 
@@ -2044,7 +2115,10 @@ describe('requests abort instead of hanging on a black-holed server', () => {
     expect(err).toMatchObject({ status: 0, message: 'Server took too long to respond.' });
   });
 
-  it('a mutation gets the longer 20s budget: alive past the GET deadline, aborted at 20s', async () => {
+  it.each<Entry>([
+    entry,
+    { id: 'm1', childId: '5', type: 'medication', time: 0, name: 'Vitamin D', dosage: 400, dosageUnit: 'IU', tags: [] },
+  ])('a $type create aborts at 20s without a second write', async (entry) => {
     vi.useFakeTimers();
     stubBlackHoleFetch();
     let outcome: unknown = 'pending';
@@ -2058,6 +2132,7 @@ describe('requests abort instead of hanging on a black-holed server', () => {
     const err = await guard;
     expect(err).toBeInstanceOf(ApiError);
     expect(err).toMatchObject({ status: 0, message: 'Server took too long to respond.' });
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 
   it('clears the abort timer once the request settles (no stray timer left armed)', async () => {
