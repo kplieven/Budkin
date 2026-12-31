@@ -45,6 +45,7 @@ import {
 import { reconcileTimers } from '@/data/serverTimers';
 import { matchServerChild, uploadUnsynced, type UploadDeps } from '@/data/sync';
 import { ApiError, isHiddenTag, normalizeServerUrl } from '@/api/client';
+import { resolveServerToken, type ServerCredentials } from '@/api/serverCredentials';
 import { nextChildColor } from '@/lib/color';
 import { olderHistorySince, recentHistorySince } from '@/lib/historyRange';
 import { DEMO_TAGS } from '@/data/seed';
@@ -328,7 +329,7 @@ interface AppActions {
   refresh: (opts?: { push?: boolean; historySinceMs?: number }) => Promise<void>;
   loadOlderHistory: () => Promise<void>;
   loadMoreNotes: () => Promise<void>;
-  connect: (serverUrl: string, token: string) => Promise<void>;
+  connect: (serverUrl: string, credentials: ServerCredentials) => Promise<void>;
   /** `opts.uploadAnyway` overrides the non-empty-server guard, attaching to matching
    *  server children instead of duplicating them. Safe to call again after a `partial`. */
   adopt: (serverUrl: string, token: string, opts?: { uploadAnyway?: boolean }) => Promise<AdoptResult>;
@@ -1836,10 +1837,12 @@ export const useAppStore = create<AppStore>((set, get) => ({
       set({ notesLoadingOlder: false });
     }
   },
-  connect: async (serverUrl, token) => {
+  connect: async (serverUrl, credentials) => {
+    if (get().connecting) return;
     set({ connecting: true, connectError: null });
-    const conn: Connection = { mode: 'server', serverUrl, token };
     try {
+      const token = await resolveServerToken(serverUrl, credentials);
+      const conn: Connection = { mode: 'server', serverUrl, token };
       const sameOrigin = (await loadEntityOrigin()) === normalizeServerUrl(serverUrl);
       const before = get();
       const saved = sameOrigin && before.children.length === 0 ? await loadEntities() : null;

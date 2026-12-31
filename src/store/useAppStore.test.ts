@@ -5520,6 +5520,32 @@ describe('connect() reconciles the server load with local data (session-expiry r
     expect(h.entityOrigin).toBe('http://x');
   });
 
+  it('connects with the API token from password sign-in and saves only the token', async () => {
+    const serverUrl = 'https://baby.example';
+    const token = 'a'.repeat(40);
+    const fetch = vi.fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(new Response('<input name="csrfmiddlewaretoken" value="maskedCsrf">', {
+        headers: { 'Set-Cookie': 'csrftoken=csrfsecret; Path=/' },
+      }))
+      .mockResolvedValueOnce(new Response(null, {
+        status: 302,
+        headers: { Location: '/user/add-device/', 'Set-Cookie': 'sessionid=session; Path=/' },
+      }))
+      .mockResolvedValueOnce(new Response(`<div data-content='BABYBUDDY-LOGIN:{"api_key":"${token}"}'></div>`));
+    vi.stubGlobal('fetch', fetch);
+    try {
+      await s().connect(serverUrl, { username: 'caregiver', password: 'a password' });
+      await flush();
+      const connection = { mode: 'server', serverUrl, token };
+      expect(s().connection).toEqual(connection);
+      expect(loadFromServer).toHaveBeenCalledWith(connection, undefined, expect.any(Number));
+      expect(saveConnection).toHaveBeenLastCalledWith(connection);
+      expect(h.servers).toEqual([{ serverUrl, token, lastUsedAt: expect.any(Number) }]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('connecting to a DIFFERENT server than the stored data came from takes the server load wholesale (no cross-server merge)', async () => {
     // Same post-expiry shape as the merge test above, but the stored data belongs to
     // another server. Numeric server ids collide across servers (child 501 exists on

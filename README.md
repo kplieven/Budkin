@@ -43,16 +43,20 @@ or endorsed by the Baby Buddy project.
 
 ## Using it with Baby Buddy
 
-On the welcome screen, tap **"Yes, I have a server"** and enter:
-
-- your Baby Buddy URL (e.g. `https://baby.example.com` or `http://192.168.1.10:8000`)
-- an API token, from Baby Buddy under **Settings > User > API**
+On the welcome screen, tap **"Yes, I have a server"** and enter your Baby Buddy
+URL (e.g. `https://baby.example.com`). Choose **Username and password** to sign
+in to your Baby Buddy account over HTTPS. Budkin retrieves your existing API
+token for sync and saves only the token. You can also paste your token from
+**Settings > User > API**.
 
 Sync is two-way and automatic, with a manual refresh when you want it. Several
 devices can work at once, so you can start a timer on one and end it on another.
 
-The phone needs to reach the server: same LAN, VPN or a public hostname. Plain
-`http://` LAN servers work on Android. iOS requires HTTPS or an ATS exception.
+The phone needs to reach the server on the same LAN, over a VPN, or via a public
+hostname. API-token connections to plain `http://` LAN servers work on Android.
+iOS requires HTTPS or an ATS exception. In the web build, password sign-in uses
+Baby Buddy's session cookies. Use an API token if your browser blocks those
+cookies or your server disallows credentialed cross-origin requests.
 
 Tapping **"Just use this device"** skips all of that and keeps everything on the
 phone. You can connect a server later, and you choose what happens to the

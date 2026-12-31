@@ -2,21 +2,22 @@ import Constants from 'expo-constants';
 import { openBrowserAsync } from 'expo-web-browser';
 import { router, useFocusEffect } from 'expo-router';
 import { useCallback, useRef, useState } from 'react';
-import { ActivityIndicator, ScrollView, TextInput, View } from 'react-native';
+import { ActivityIndicator, ScrollView, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { hasServerCredentials, type ServerCredentials } from '@/api/serverCredentials';
 import { isHovered } from '@/components/hover';
 import { Icon } from '@/components/Icon';
 import { Tappable } from '@/components/press';
 import { Txt } from '@/components/Txt';
 import { versionLabel } from '@/lib/appVersion';
-import { fontFamily } from '@/theme/fonts';
 import { hexA } from '@/lib/color';
 import { shadowStyle } from '@/theme/shadow';
 import { useAppStore } from '@/store/useAppStore';
 import type { SavedServer } from '@/data/servers';
 import { useTheme } from '@/theme/useTheme';
 import { SavedServerList } from '@/features/connect/SavedServerList';
+import { ServerConnectionFields } from '@/features/connect/ServerConnectionFields';
 import { SetupButton } from '@/features/setup/SetupButton';
 import { nextAfterConnect } from '@/features/setup/routing';
 import { useFinishSetup } from '@/features/setup/useFinishSetup';
@@ -25,7 +26,7 @@ export default function Onboarding() {
   const t = useTheme();
   const insets = useSafeAreaInsets();
   const [url, setUrl] = useState('');
-  const [token, setToken] = useState('');
+  const [credentials, setCredentials] = useState<ServerCredentials>('');
 
   const connected = useAppStore((s) => s.connected);
   const connecting = useAppStore((s) => s.connecting);
@@ -36,6 +37,8 @@ export default function Onboarding() {
   const [pendingUrl, setPendingUrl] = useState<string | null>(null);
   const [entering, setEntering] = useState(false);
   const finish = useFinishSetup();
+  const busy = connecting || entering;
+  const canSubmit = !busy && !!url.trim() && hasServerCredentials(credentials);
 
   // Local mode also sets `connected`, so this screen keys off a real SERVER
   // connection: entering local mode must not make the connect form unreachable.
@@ -91,21 +94,15 @@ export default function Onboarding() {
   // fields ready to fix) and reuses the normal connect action.
   const tryServer = (srv: SavedServer) => {
     setUrl(srv.serverUrl);
-    setToken(srv.token);
+    setCredentials(srv.token);
     setPendingUrl(srv.serverUrl);
-    connect(srv.serverUrl, srv.token);
+    void connect(srv.serverUrl, srv.token);
   };
 
-  const input = {
-    height: 54,
-    borderRadius: 15,
-    backgroundColor: t.surface,
-    borderWidth: 1.5,
-    borderColor: t.line2,
-    paddingHorizontal: 16,
-    fontSize: 15.5,
-    fontFamily: fontFamily(500),
-    color: t.text,
+  const submit = () => {
+    setPendingUrl(null);
+    if (typeof credentials !== 'string') setCredentials({ ...credentials, password: '' });
+    void connect(url.trim(), credentials);
   };
 
   return (
@@ -155,80 +152,40 @@ export default function Onboarding() {
           Connect your{'\n'}Baby Buddy server
         </Txt>
         <Txt weight={500} size={15} color={t.dim} style={{ marginTop: 10, lineHeight: 22 }}>
-          Baby Buddy runs on your own server. Paste its address and an access token to start logging.
+          Enter your Baby Buddy server address and choose how to sign in.
         </Txt>
 
         <SavedServerList
           onPick={tryServer}
           busyUrl={connecting ? pendingUrl : null}
-          disabled={connecting}
+          disabled={busy}
           style={{ marginTop: 26 }}
         />
 
         <View style={{ marginTop: 26 }}>
-          <Txt weight={700} size={13} color={t.dim} style={{ marginBottom: 8 }}>
-            SERVER URL
-          </Txt>
-          <TextInput
-            value={url}
-            onChangeText={setUrl}
-            placeholder="https://babybuddy.home.lan"
-            placeholderTextColor={t.faint}
-            autoCapitalize="none"
-            autoCorrect={false}
-            keyboardType="url"
-            style={input}
-          />
-        </View>
-
-        <View style={{ marginTop: 16 }}>
-          <Txt weight={700} size={13} color={t.dim} style={{ marginBottom: 8 }}>
-            API TOKEN
-          </Txt>
-          <TextInput
-            value={token}
-            onChangeText={setToken}
-            placeholder="Paste your token…"
-            placeholderTextColor={t.faint}
-            autoCapitalize="none"
-            autoCorrect={false}
-            style={input}
+          <ServerConnectionFields
+            url={url}
+            onUrlChange={setUrl}
+            credentials={credentials}
+            onCredentialsChange={(next) => {
+              setCredentials(next);
+              useAppStore.setState({ connectError: null });
+            }}
+            disabled={busy}
           />
           {connectError && (
-            <Txt weight={600} size={13} color="#E2725B" style={{ marginTop: 8 }}>
+            <Txt accessibilityRole="alert" weight={600} size={13} color="#E2725B" style={{ marginTop: 8 }}>
               {connectError}
             </Txt>
           )}
         </View>
 
-        <View
-          style={{
-            marginTop: 20,
-            backgroundColor: hexA(t.primary, t.dark ? 0.1 : 0.08),
-            borderWidth: 1,
-            borderColor: hexA(t.primary, 0.3),
-            borderRadius: 16,
-            padding: 16,
-          }}
-        >
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 8 }}>
-            <Icon name="info" color={t.primary} size={18} />
-            <Txt weight={700} size={14} color={t.primary}>
-              Where do I find my token?
-            </Txt>
-          </View>
-          <Txt weight={500} size={13.5} color={t.dim} style={{ lineHeight: 20 }}>
-            On your server, open <Txt weight={700} size={13.5} color={t.text}>Settings → User → API</Txt>. Copy
-            the long token string and paste it above. Never your password.
-          </Txt>
-        </View>
-
         <Tappable
-          onPress={() => { setPendingUrl(null); connect(url, token); }}
-          disabled={connecting}
+          onPress={submit}
+          disabled={!canSubmit}
           accessibilityRole="button"
           accessibilityLabel="Connect"
-          accessibilityState={{ disabled: connecting }}
+          accessibilityState={{ disabled: !canSubmit, busy: connecting }}
           style={(s) => [
             {
               marginTop: 24,
@@ -237,11 +194,11 @@ export default function Onboarding() {
               backgroundColor: t.primary,
               alignItems: 'center',
               justifyContent: 'center',
-              opacity: connecting ? 0.85 : 1,
-              cursor: connecting ? 'auto' : 'pointer',
+              opacity: canSubmit || connecting ? 1 : 0.5,
+              cursor: canSubmit ? 'pointer' : 'auto',
             },
             shadowStyle(`0px 8px 22px ${hexA(t.primary, 0.35)}`),
-            !connecting && isHovered(s) && { opacity: 0.9 },
+            canSubmit && isHovered(s) && { opacity: 0.9 },
           ]}
         >
           {connecting ? (
@@ -273,7 +230,7 @@ export default function Onboarding() {
           label="Just use this device"
           variant="secondary"
           onPress={goLocal}
-          disabled={entering || connecting}
+          disabled={busy}
           style={{ marginTop: 16 }}
         />
 
