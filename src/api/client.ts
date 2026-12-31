@@ -677,6 +677,9 @@ export class BabybuddyClient {
       const keepalive = typeof document !== 'undefined' && !isForm && method !== 'GET';
       res = await fetch(`${this.apiBase}${path}`, {
         ...init,
+        // Baby Buddy can prefer a browser session over the API token. Send the
+        // token alone so same-origin writes use token auth and need no session CSRF.
+        credentials: 'omit',
         keepalive,
         signal: controller.signal,
         headers: {

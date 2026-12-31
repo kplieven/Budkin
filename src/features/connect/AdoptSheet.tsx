@@ -1,7 +1,8 @@
 import { useState } from 'react';
-import { ActivityIndicator, ScrollView, TextInput, View } from 'react-native';
+import { ActivityIndicator, ScrollView, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { hasServerCredentials, resolveServerToken, type ServerCredentials } from '@/api/serverCredentials';
 import { BottomSheet } from '@/components/BottomSheet';
 import { isHovered } from '@/components/hover';
 import { Icon } from '@/components/Icon';
@@ -9,10 +10,10 @@ import { IconButton } from '@/components/IconButton';
 import { Tappable } from '@/components/press';
 import { Txt } from '@/components/Txt';
 import { SavedServerList } from '@/features/connect/SavedServerList';
+import { ServerConnectionFields } from '@/features/connect/ServerConnectionFields';
 import type { SavedServer } from '@/data/servers';
 import { hexA } from '@/lib/color';
-import { fontFamily } from '@/theme/fonts';
-import { useAppStore, type AdoptResult } from '@/store/useAppStore';
+import { useAppStore } from '@/store/useAppStore';
 import { useTheme } from '@/theme/useTheme';
 
 /** Warning-card tone, the same amber used by the offline banner and TopBar. */
@@ -21,7 +22,9 @@ const WARN_COLOR = '#E2B554';
 /** Which content/footer the sheet is showing. A separate `busy` flag, not a 4th
  *  "checking" screen, drives the in-flight spinner, so tapping "Upload anyway" from
  *  the guard card keeps the guard copy on screen while the button spins. */
-type Screen = 'form' | 'guard' | 'partial';
+type Screen =
+  | { kind: 'form' }
+  | { kind: 'guard' | 'partial'; serverUrl: string; token: string; uploadAnyway: boolean };
 
 export function AdoptSheet() {
   const open = useAppStore((s) => s.adoptSheet);
@@ -38,38 +41,36 @@ function Inner() {
   const close = useAppStore((s) => s.closeAdopt);
 
   const [url, setUrl] = useState('');
-  const [token, setToken] = useState('');
-  const [screen, setScreen] = useState<Screen>('form');
+  const [credentials, setCredentials] = useState<ServerCredentials>('');
+  const [screen, setScreen] = useState<Screen>({ kind: 'form' });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  // opts used by the most recent attempt, so a `partial` Retry repeats it exactly.
-  const [uploadAnyway, setUploadAnyway] = useState(false);
-
-  const canSubmit = url.trim().length > 0 && token.trim().length > 0;
+  const canSubmit = !!url.trim() && hasServerCredentials(credentials);
 
   // Every `adopt()` call MUST be try/caught: a post-upload reload failure isn't
   // wrapped internally and would otherwise reject out of this handler.
-  const attempt = async (opts?: { uploadAnyway?: boolean }) => {
+  const attempt = async (uploadAnyway = false) => {
+    if (busy) return;
     setBusy(true);
     setError(null);
-    let result: AdoptResult;
     try {
-      result = await adopt(url.trim(), token.trim(), opts);
+      const serverUrl = screen.kind === 'form' ? url.trim() : screen.serverUrl;
+      const token = screen.kind === 'form' ? await resolveServerToken(serverUrl, credentials) : screen.token;
+      if (typeof credentials !== 'string') setCredentials({ ...credentials, password: '' });
+      const result = await adopt(serverUrl, token, { uploadAnyway });
+      if (result.status === 'error') throw new Error(result.message);
+      if (result.status === 'guard' || result.status === 'partial') {
+        // Keep the received token for the guard and for partial-upload retries.
+        setScreen({ kind: result.status, serverUrl, token, uploadAnyway });
+      } else {
+        close();
+        showToast("Synced — you're now connected.");
+      }
     } catch (e) {
-      result = { status: 'error', message: e instanceof Error ? e.message : "Couldn't reach the server." };
-    }
-    setBusy(false);
-    if (result.status === 'error') {
-      setScreen('form');
-      setError(result.message);
-    } else if (result.status === 'guard') {
-      setScreen('guard');
-    } else if (result.status === 'partial') {
-      setUploadAnyway(!!opts?.uploadAnyway);
-      setScreen('partial');
-    } else {
-      close();
-      showToast("Synced — you're now connected.");
+      setScreen({ kind: 'form' });
+      setError(e instanceof Error ? e.message : "Couldn't reach the server.");
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -79,28 +80,17 @@ function Inner() {
   // ask about: a tap on a history row must not answer that question by itself.
   const pick = (srv: SavedServer) => {
     setUrl(srv.serverUrl);
-    setToken(srv.token);
+    setCredentials(srv.token);
     setError(null);
   };
 
   // Guard card's "Use the server's data": switch to the server WITHOUT uploading local
   // data, so the normal connect() flow and not adopt().
   const useServerData = () => {
-    void connect(url.trim(), token.trim());
+    if (screen.kind !== 'guard' || busy) return;
+    void connect(screen.serverUrl, screen.token);
     close();
   };
-
-  const input = {
-    height: 54,
-    borderRadius: 15,
-    backgroundColor: t.surface,
-    borderWidth: 1.5,
-    borderColor: t.line2,
-    paddingHorizontal: 16,
-    fontSize: 15.5,
-    fontFamily: fontFamily(500),
-    color: t.text,
-  } as const;
 
   const warnCard = {
     backgroundColor: t.dark ? '#3A2E18' : '#FBEFD4',
@@ -125,7 +115,7 @@ function Inner() {
       </View>
 
       <ScrollView style={{ flexShrink: 1 }} contentContainerStyle={{ paddingHorizontal: 20, paddingBottom: 12 }} keyboardShouldPersistTaps="handled">
-        {screen === 'form' && (
+        {screen.kind === 'form' && (
           <>
             <Txt weight={500} size={14} color={t.dim} style={{ marginBottom: 20, lineHeight: 20 }}>
               Connect a Baby Buddy server to upload everything on this device and keep it in sync.
@@ -133,43 +123,25 @@ function Inner() {
 
             <SavedServerList onPick={pick} disabled={busy} style={{ marginBottom: 20 }} />
 
-            <Txt weight={700} size={13} color={t.dim} style={{ marginBottom: 8 }}>
-              SERVER URL
-            </Txt>
-            <TextInput
-              value={url}
-              onChangeText={setUrl}
-              placeholder="https://babybuddy.home.lan"
-              placeholderTextColor={t.faint}
-              autoCapitalize="none"
-              autoCorrect={false}
-              keyboardType="url"
-              editable={!busy}
-              style={[input, { marginBottom: 16 }]}
-            />
-
-            <Txt weight={700} size={13} color={t.dim} style={{ marginBottom: 8 }}>
-              API TOKEN
-            </Txt>
-            <TextInput
-              value={token}
-              onChangeText={setToken}
-              placeholder="Paste your token…"
-              placeholderTextColor={t.faint}
-              autoCapitalize="none"
-              autoCorrect={false}
-              editable={!busy}
-              style={input}
+            <ServerConnectionFields
+              url={url}
+              onUrlChange={setUrl}
+              credentials={credentials}
+              onCredentialsChange={(next) => {
+                setCredentials(next);
+                setError(null);
+              }}
+              disabled={busy}
             />
             {error && (
-              <Txt weight={600} size={13} color="#E2725B" style={{ marginTop: 8 }}>
+              <Txt accessibilityRole="alert" weight={600} size={13} color="#E2725B" style={{ marginTop: 8 }}>
                 {error}
               </Txt>
             )}
           </>
         )}
 
-        {screen === 'guard' && (
+        {screen.kind === 'guard' && (
           <View style={warnCard}>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 8 }}>
               <Icon name="info" color={WARN_COLOR} size={18} />
@@ -184,7 +156,7 @@ function Inner() {
           </View>
         )}
 
-        {screen === 'partial' && (
+        {screen.kind === 'partial' && (
           <View style={warnCard}>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 8 }}>
               <Icon name="info" color={WARN_COLOR} size={18} />
@@ -200,7 +172,7 @@ function Inner() {
       </ScrollView>
 
       <View style={{ flexDirection: 'row', gap: 10, paddingHorizontal: 20, paddingTop: 12, paddingBottom: insets.bottom + 8, borderTopWidth: 1, borderTopColor: t.line, flexShrink: 0 }}>
-        {screen === 'form' && (
+        {screen.kind === 'form' && (
           <Tappable
             onPress={() => attempt()}
             disabled={!canSubmit || busy}
@@ -232,7 +204,7 @@ function Inner() {
           </Tappable>
         )}
 
-        {screen === 'guard' && (
+        {screen.kind === 'guard' && (
           <>
             <Tappable
               onPress={useServerData}
@@ -260,7 +232,7 @@ function Inner() {
               </Txt>
             </Tappable>
             <Tappable
-              onPress={() => attempt({ uploadAnyway: true })}
+              onPress={() => attempt(true)}
               disabled={busy}
               accessibilityRole="button"
               accessibilityLabel="Upload anyway"
@@ -290,9 +262,9 @@ function Inner() {
           </>
         )}
 
-        {screen === 'partial' && (
+        {screen.kind === 'partial' && (
           <Tappable
-            onPress={() => attempt(uploadAnyway ? { uploadAnyway: true } : undefined)}
+            onPress={() => attempt(screen.uploadAnyway)}
             disabled={busy}
             accessibilityRole="button"
             accessibilityLabel="Retry"
