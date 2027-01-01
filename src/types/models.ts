@@ -7,7 +7,9 @@ export type ActivityType = 'feeding' | 'sleep' | 'diaper' | 'pumping' | 'tummy' 
 
 export type FeedType = 'breast' | 'formula' | 'fortified' | 'solid';
 export type FeedMethod = 'left' | 'right' | 'both' | 'bottle' | 'parent' | 'self';
-export type DiaperColor = 'black' | 'brown' | 'green' | 'yellow';
+export const LEGACY_DIAPER_COLORS = ['black', 'brown', 'green', 'yellow'] as const;
+export const DIAPER_COLORS = [...LEGACY_DIAPER_COLORS, 'gray', 'orange', 'red', 'white'] as const;
+export type DiaperColor = (typeof DIAPER_COLORS)[number];
 
 /** What the next feeding draft opens on. Local only, a seed rather than a record, and
  *  held per child: one shared value meant that with twins the sheet opened on the OTHER

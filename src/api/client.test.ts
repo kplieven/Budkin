@@ -512,6 +512,46 @@ describe('listTags + HIDDEN_TAGS', () => {
   });
 });
 
+describe('diaper colour choices', () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const client = () => new BabybuddyClient('https://x', 't');
+
+  it.each([
+    ['black', 'brown', 'green', 'yellow'],
+    ['black', 'brown', 'green', 'yellow', 'gray', 'orange', 'red', 'white'],
+  ].map((colors) => ({ colors })))('uses the server’s advertised choices ($colors)', async ({ colors }) => {
+    const choices = [...colors, '', 'future-colour'].map((value) => ({ value, display_name: value }));
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ actions: { POST: { color: { choices } } } }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(client().getDiaperColors()).resolves.toEqual(colors);
+    expect(fetchMock).toHaveBeenCalledWith('https://x/api/changes/', expect.objectContaining({
+      method: 'OPTIONS', headers: expect.objectContaining({ Authorization: 'Token t' }),
+    }));
+  });
+
+  it('treats a preflight-only response and absent field metadata as unknown', async () => {
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(jsonResponse(undefined, 204))
+      .mockResolvedValueOnce(jsonResponse({ actions: {} })));
+    await expect(client().getDiaperColors()).resolves.toBeNull();
+    await expect(client().getDiaperColors()).resolves.toBeNull();
+  });
+
+  it.each(['gray', 'orange', 'red', 'white'] as const)('round-trips the %s colour on a diaper entry', async (color) => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse({ id: 8 }))
+      .mockResolvedValueOnce(jsonResponse({ results: [{ id: 8, time: toISO(TIME), solid: true, color }] }));
+    vi.stubGlobal('fetch', fetchMock);
+    const entry: Entry = { id: 'd1', childId: '5', type: 'diaper', time: TIME, wet: false, solid: true, color, tags: [] };
+
+    await expect(client().createEntry(entry, 5)).resolves.toBe(8);
+    const [, init] = fetchMock.mock.calls[0];
+    expect(JSON.parse(init.body)).toMatchObject({ color });
+    await expect(client().listChanges('5')).resolves.toMatchObject([{ color }]);
+  });
+});
+
 // The real `/api/profile/` shape (per babybuddy/api/serializers.py): account fields
 // nest under a `user` object, `language`/`timezone` are top-level on the profile
 // itself (NOT under a `settings` sub-object, despite the backing model being named

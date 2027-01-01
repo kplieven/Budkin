@@ -12,6 +12,7 @@ import { LevelScale } from '@/components/LevelScale';
 import { Tappable } from '@/components/press';
 import { Stepper } from '@/components/Stepper';
 import { Txt } from '@/components/Txt';
+import { DiaperColorPicker } from '@/features/log/DiaperColorPicker';
 import { TimeEntry } from '@/features/log/TimeEntry';
 import { ACTIVITY_LABEL, DIAPER_LEVELS, DURATION_SHORTCUTS, INTAKE_LEVELS, allowsMultipleChildren, feedAmountKind } from '@/lib/activities';
 import { hexA } from '@/lib/color';
@@ -19,10 +20,9 @@ import { fmtClock } from '@/lib/format';
 import { eligibleTargetChildren, sheetTargetIds, targetChildrenLabel } from '@/lib/logTargets';
 import { DEFAULT_TEMPERATURE } from '@/lib/units';
 import { fontFamily } from '@/theme/fonts';
-import { SOLID_COLORS } from '@/theme/tokens';
 import { useAppStore, visibleTags } from '@/store/useAppStore';
 import { useTheme } from '@/theme/useTheme';
-import type { DiaperColor, FeedMethod, FeedType, Tag } from '@/types/models';
+import type { FeedMethod, FeedType, Tag } from '@/types/models';
 
 const FEED_TYPES: [FeedType, string][] = [
   ['breast', 'Breast milk'],
@@ -37,12 +37,6 @@ const FEED_METHODS: [FeedMethod, string][] = [
   ['bottle', 'Bottle'],
   ['parent', 'Parent fed'],
   ['self', 'Self fed'],
-];
-const COLORS: [DiaperColor, string][] = [
-  ['black', SOLID_COLORS.black],
-  ['brown', SOLID_COLORS.brown],
-  ['green', SOLID_COLORS.green],
-  ['yellow', SOLID_COLORS.yellow],
 ];
 // Quick-pick dosage units. Baby Buddy's `dosage_unit` is free text, so these are just
 // shortcuts and the "+ Other" field takes anything else. µg uses the real micro sign.
@@ -734,18 +728,7 @@ export function LogSheet() {
             {te.solid && (
               <>
                 <FieldLabel>Color</FieldLabel>
-                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 16 }}>
-                  {COLORS.map(([v, swatch]) => (
-                    <Chip
-                      key={v}
-                      label={v.charAt(0).toUpperCase() + v.slice(1)}
-                      color={color}
-                      swatch={swatch}
-                      selected={te.color === v}
-                      onPress={() => setTE({ color: v })}
-                    />
-                  ))}
-                </View>
+                <DiaperColorPicker value={te.color} onChange={(color) => setTE({ color })} tint={color} />
               </>
             )}
             {te.solid && (

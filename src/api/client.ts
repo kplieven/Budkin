@@ -8,6 +8,7 @@
 
 import { INTAKE_LEVELS, feedAmountKind } from '@/lib/activities';
 import { normalizeWash } from '@/lib/wash';
+import { DIAPER_COLORS } from '@/types/models';
 import type {
   ActivityType,
   BathEntry,
@@ -691,11 +692,12 @@ export class BabybuddyClient {
   private async request<T>(path: string, init?: RequestInit): Promise<T> {
     let res: Response;
     const method = init?.method ?? 'GET';
+    const isRead = method === 'GET' || method === 'OPTIONS';
     // Away from the home LAN the server address often black-holes, and `fetch` then
     // neither resolves nor rejects until the platform's socket timeout, which can be
     // minutes. A write gets more room because aborting one the server actually committed
     // re-queues it and risks a duplicate.
-    const timeoutMs = method === 'GET' ? 10000 : 20000;
+    const timeoutMs = isRead ? 10000 : 20000;
     const controller = new AbortController();
     const abortTimer = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -706,7 +708,7 @@ export class BabybuddyClient {
       // queue with no "offline" signal until the next foreground refresh. Never for
       // FormData: a photo upload can exceed keepalive's 64KB body budget. The abort timer
       // does not fight it, since freezing the page freezes the timer.
-      const keepalive = typeof document !== 'undefined' && !isForm && method !== 'GET';
+      const keepalive = typeof document !== 'undefined' && !isForm && !isRead;
       res = await fetch(`${this.apiBase}${path}`, {
         ...init,
         // Baby Buddy can prefer a browser session over the API token. Send the
@@ -895,6 +897,15 @@ export class BabybuddyClient {
       notes: s.notes || undefined,
       tags: (s.tags ?? []).map((t: any) => (typeof t === 'string' ? t : t.name)),
     }));
+  }
+
+  async getDiaperColors(): Promise<DiaperColor[] | null> {
+    const metadata = await this.request<{
+      actions?: { POST?: { color?: { choices?: unknown } } };
+    } | undefined>('/changes/', { method: 'OPTIONS' });
+    const choices = metadata?.actions?.POST?.color?.choices;
+    if (!Array.isArray(choices)) return null;
+    return DIAPER_COLORS.filter((color) => choices.some((choice) => choice?.value === color));
   }
 
   async listChanges(childId: string, limit = 50, offset = 0): Promise<DiaperEntry[]> {

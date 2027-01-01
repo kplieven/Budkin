@@ -3,6 +3,8 @@
  * matches its Design Tokens table. Two themes, Night (default) and Daylight.
  */
 
+import type { DiaperColor } from '@/types/models';
+
 export type ThemeMode = 'dark' | 'light';
 
 export type ActivityKey = 'feeding' | 'sleep' | 'diaper' | 'pumping' | 'tummy' | 'bath' | 'temperature' | 'medication' | 'note' | 'milestone';
@@ -102,11 +104,15 @@ const ACTIVITY_DAYLIGHT: Record<ActivityKey, string> = {
 };
 
 /** Diaper "solid" stool color swatches, identical in both themes. */
-export const SOLID_COLORS: Record<'black' | 'brown' | 'green' | 'yellow', string> = {
+export const SOLID_COLORS: Record<DiaperColor, string> = {
   black: '#3A3330',
   brown: '#7A5230',
   green: '#6F8F4A',
   yellow: '#D8B04A',
+  gray: '#858181',
+  orange: '#DC8246',
+  red: '#C6544F',
+  white: '#FFFFFF',
 };
 
 export function makeTheme(mode: ThemeMode): Theme {
